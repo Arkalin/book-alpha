@@ -7,7 +7,7 @@ name = "bookalpha"
 version = "0.1.0"
 description = "Autonomous alpha factor evolution with dual-library book RAG and 6D IC decay diagnostics"
 readme = "README.md"
-requires-python = ">=3.10,<3.12"
+requires-python = ">=3.11,<3.12"
 dependencies = [
     "numpy>=1.26,<3",
     "pandas>=2.1,<3",
@@ -36,12 +36,17 @@ pythonpath = ["."]
 addopts = "-q"
 
 [tool.ruff]
-target-version = "py310"
+target-version = "py311"
 line-length = 100
 src = ["src", "scripts", "backend", "tests"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
+
+[tool.ruff.lint.per-file-ignores]
+# StrEnum would change str(member) from "Class.NAME" to the raw value.
+"src/bookalpha/schemas/common.py" = ["UP042"]
+"src/bookalpha/schemas/backtest.py" = ["UP042"]
 
 [tool.mypy]
 python_version = "3.11"

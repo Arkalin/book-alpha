@@ -7,14 +7,14 @@ Defines the installable Python package boundaries, runtime version constraints, 
 ## Requirements
 
 ### Requirement: Python runtime version constraint
-The package metadata SHALL restrict supported Python interpreters to versions `>=3.10,<3.12`, and the repository root MUST pin default toolchain selection to Python `3.11` via `.python-version`.
+The package metadata SHALL restrict supported Python interpreters to versions `>=3.11,<3.12`, and the repository root MUST pin default toolchain selection to Python `3.11` via `.python-version`.
 
 #### Scenario: Compatible Python 3.11 installation
 - **WHEN** a developer installs the package in editable mode under Python `3.11` using `uv` or `pip`
 - **THEN** metadata resolution succeeds without interpreter version errors
 
 #### Scenario: Unsupported Python version rejected
-- **WHEN** a developer attempts to install the package under Python `3.12` or `3.13`
+- **WHEN** a developer attempts to install the package under Python `3.10`, `3.12`, or `3.13`
 - **THEN** the package installer rejects the environment due to `requires-python` incompatibility
 
 ### Requirement: Modular optional dependency groups

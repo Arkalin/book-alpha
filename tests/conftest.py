@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -156,5 +156,5 @@ def sample_evolution_node(
         diagnosis=sample_diagnosis_report,
         fitness_score=sample_diagnosis_report.fitness.total_score,
         status=NodeStatus.REVERTED,
-        created_at=datetime(2025, 1, 2, 3, 4, tzinfo=timezone.utc),
+        created_at=datetime(2025, 1, 2, 3, 4, tzinfo=UTC),
     )

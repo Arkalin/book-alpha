@@ -6,7 +6,7 @@ import json
 import os
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from inspect import signature
 from pathlib import Path
 from typing import TypeVar
@@ -349,7 +349,7 @@ def test_experience_entry_round_trip() -> None:
         delta_fitness=-0.03,
         outcome=NodeStatus.REVERTED,
         lesson="Smoothing alone did not recover net returns.",
-        created_at=datetime(2025, 1, 2, tzinfo=timezone.utc),
+        created_at=datetime(2025, 1, 2, tzinfo=UTC),
     )
 
     assert _round_trip(entry).outcome is NodeStatus.REVERTED
@@ -368,7 +368,7 @@ def test_chapter_coverage_round_trip() -> None:
                 acceptance_rate=0.25,
             )
         ],
-        updated_at=datetime(2025, 1, 2, tzinfo=timezone.utc),
+        updated_at=datetime(2025, 1, 2, tzinfo=UTC),
     )
 
     assert _round_trip(coverage).entries[0].library_type is LibraryType.REMEDIATION
@@ -378,7 +378,7 @@ def test_event_record_round_trip() -> None:
     event = EventRecord(
         event_id="event-1",
         exp_id="run-1",
-        timestamp=datetime(2025, 1, 2, 3, 4, tzinfo=timezone.utc),
+        timestamp=datetime(2025, 1, 2, 3, 4, tzinfo=UTC),
         stage="diagnosing",
         event_type="gate_evaluated",
         seed_id="seed-1",

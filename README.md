@@ -90,13 +90,13 @@ book-alpha/
 
 > **并行开发入口**：[模块分工、共享契约和 Mock 替换指南](docs/parallel-development.md)。安装开发依赖后即可离线运行，无需配置 API、Qlib、书籍或真实行情。[示例实验](tests/fixtures/runs/demo/)只含合成数据。
 
-- **Python**：3.10 或 3.11（推荐 3.11）
+- **Python**：仅支持 3.11.x
 - **Node.js**：18+（仅运行 `frontend/` 看板时需要）
 - **硬件要求**：普通笔记本 CPU 即可完成回测与实验（LLM、Embedding、Rerank 均通过 OpenAI 兼容 API 调用；PDF 公式解析可使用 MinerU 云端 API 或离线预处理后共享 Markdown）
 
 ```bash
 # 1. 创建虚拟环境并安装 Python 依赖
-python -m venv .venv
+python3.11 -m venv .venv        # Windows: py -3.11 -m venv .venv
 source .venv/bin/activate        # Windows: .venv\Scripts\activate
 pip install -e ".[dev]"
 

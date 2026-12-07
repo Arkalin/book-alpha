@@ -1,6 +1,6 @@
 # BookAlpha 并行开发指南
 
-六个模块可以从同一份合成实验开始。先在仓库根目录使用 Python 3.10 或 3.11 创建并激活虚拟环境，然后执行：
+六个模块可以从同一份合成实验开始。先在仓库根目录使用 Python 3.11.x 创建并激活虚拟环境，然后执行：
 
 ```sh
 python -m pip install -e ".[dev]"
@@ -111,4 +111,4 @@ python -m pytest -ra
 git diff --check
 ```
 
-[CI](../.github/workflows/ci.yml) 在 push 和 PR 上分别验证 Python 3.10 的 `dev` 与 Python 3.11 的 `dev,backend`。前者允许跳过 FastAPI，后者强制导入应用。CI 不需要私密变量或行情。正式联调另验真实数据隔离、业务性能、HTTP 行为和消融结果。
+[CI](../.github/workflows/ci.yml) 在 push 和 PR 上使用 Python 3.11 分别验证 `dev` 与 `dev,backend` 两组依赖。前者允许跳过 FastAPI，后者强制导入应用。CI 不需要私密变量或行情。正式联调另验真实数据隔离、业务性能、HTTP 行为和消融结果。
