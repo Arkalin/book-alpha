@@ -1,0 +1,201 @@
+config_frozen: false
+base:
+  paths:
+    data_dir: data
+    qlib_dir: data/qlib_cn
+    raw_books_dir: data/raw_books
+    indexes_dir: indexes
+    runs_dir: tests/fixtures/runs
+    reports_dir: reports
+  universe:
+    primary: csi300
+    generalization:
+    - csi500
+    use_dynamic_constituents: true
+  splits:
+    train:
+      start_date: '2016-01-01'
+      end_date: '2020-12-31'
+    valid:
+      start_date: '2021-01-01'
+      end_date: '2023-12-31'
+    test:
+      start_date: '2024-01-01'
+      end_date: '2025-12-31'
+  labels:
+    primary_horizon: 5
+    diagnostic_horizons:
+    - 1
+    - 2
+    - 3
+    - 5
+    - 10
+    - 20
+    expression_template: Ref($open, -{h_plus_1})/Ref($open, -1) - 1
+    enforce_valid_end_mask: true
+  random_seed: 42
+llm:
+  provider:
+    base_url_env: LLM_BASE_URL
+    api_key_env: LLM_API_KEY
+    protocol: openai_compatible
+  embedding:
+    base_url_env: EMBED_BASE_URL
+    api_key_env: EMBED_API_KEY
+    model: BAAI/bge-m3
+    timeout_seconds: 60
+    max_retries: 3
+  rerank:
+    base_url_env: RERANK_BASE_URL
+    api_key_env: RERANK_API_KEY
+    model: BAAI/bge-reranker-v2-m3
+    timeout_seconds: 60
+    max_retries: 3
+  parser_api:
+    mineru_api_key_env: MINERU_API_KEY
+  roles:
+    researcher:
+      model: gpt-4.1
+      temperature: 0.7
+      max_tokens: 4096
+      timeout_seconds: 120
+      max_retries: 3
+    critic:
+      model: gpt-4.1-mini
+      temperature: 0.2
+      max_tokens: 2048
+      timeout_seconds: 60
+      max_retries: 3
+    coder:
+      model: gpt-4.1-mini
+      temperature: 0.2
+      max_tokens: 4096
+      timeout_seconds: 120
+      max_retries: 3
+    diagnostician:
+      model: gpt-4.1
+      temperature: 0.3
+      max_tokens: 4096
+      timeout_seconds: 120
+      max_retries: 3
+    offline_tagger:
+      model: gpt-4.1-mini
+      temperature: 0.0
+      max_tokens: 2048
+      timeout_seconds: 60
+      max_retries: 3
+rag:
+  parser:
+    backend: docling
+    fallback_backend: mineru
+  chunking:
+    target_min_tokens: 600
+    target_max_tokens: 1000
+    overlap_tokens: 100
+    preserve_formulas: true
+    preserve_tables: true
+  libraries:
+    alpha_idea_raw_dir: data/raw_books/alpha_idea
+    remediation_raw_dir: data/raw_books/remediation
+    alpha_idea_index_dir: indexes/alpha_idea
+    remediation_index_dir: indexes/remediation
+  retrieval:
+    formula_list_downweight: 0.7
+    rrf_k: 60
+    rerank_candidates: 20
+    top_k: 5
+    direct_quota: 3
+    proxyable_quota: 2
+    default_view: mechanism_card
+    include_proxyable: true
+    filter_non_transferable: true
+evolution:
+  ablation_name: full
+  use_idea_rag: true
+  use_remediation_rag: true
+  use_6d_diagnosis: true
+  budget: 2
+  max_iter_per_seed: 4
+  max_critic_retries: 1
+  max_coder_retries: 3
+  exploration_quotas:
+    single_source: 0.45
+    cross_synthesis: 0.3
+    first_principles: 0.25
+  fitness:
+    lambda_decay: 0.3
+    lambda_to: 0.2
+    lambda_cplx: 0.005
+    lambda_corr: 0.5
+    ast_node_baseline: 80
+    epsilon: 0.0001
+    corr_penalty_threshold: 0.5
+    resid_icir_weight: 0.5
+  gate:
+    min_valid_rank_ic: 0.02
+    min_valid_rank_icir: 0.2
+    min_valid_resid_rank_ic: 0.012
+    require_positive_long_excess: true
+    max_pool_corr: 0.7
+    require_sign_consistency: true
+  symptom_thresholds:
+    overfit_retention_min: 0.5
+    temporal_slope_min: -0.001
+    fast_decay_halflife_max: 3.0
+    slow_lag_ar1_min: 0.95
+    regime_ic_spread_min: 0.025
+    high_vol_ic_max: -0.005
+    style_resid_retention_min: 0.5
+    industry_top1_share_max: 0.35
+    cost_sharpe_drop_max: 0.5
+    limit_ic_loss_max: 0.01
+    outlier_ic_gap_max: 0.015
+    long_excess_share_min: 0.25
+    monotonicity_spearman_min: 0.5
+    high_redundancy_corr: 0.7
+  sandbox:
+    timeout_seconds: 30
+    memory_limit_mb: 2048
+    min_coverage: 0.7
+    min_cross_sectional_std: 1.0e-08
+    dynamic_sample_instruments: 30
+    dynamic_sample_dates: 200
+    dynamic_atol: 1.0e-08
+backtest:
+  strategies:
+    csi300:
+      topk: 30
+      n_drop: 5
+    csi500:
+      topk: 50
+      n_drop: 8
+  matching:
+    execution_price: open
+    signal_delay_days: 1
+    enable_limit_filter: true
+    enable_suspension_filter: true
+    enforce_t_plus_1: true
+  costs:
+    buy_commission: 0.0003
+    sell_commission: 0.0003
+    stamp_duty: 0.0005
+    stamp_duty_sensitivity: 0.001
+    slippage: 0.0005
+  synthesis:
+    rolling_icir_window: 120
+    rolling_icir_lag: 6
+    winsorize_mad_n: 3.0
+    lgbm_params:
+      objective: regression
+      learning_rate: 0.05
+      num_leaves: 31
+      min_data_in_leaf: 20
+  stats:
+    fdr_alpha: 0.05
+    extreme_subperiods:
+    - start_date: '2024-01-01'
+      end_date: '2024-02-29'
+      name: 2024_early_quant_drawdown
+    - start_date: '2024-09-18'
+      end_date: '2024-10-15'
+      name: 2024_september_rally

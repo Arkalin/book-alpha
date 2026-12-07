@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from datetime import date
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from .common import SplitMode
 
 
 class SynthesisMode(str, Enum):
@@ -50,6 +53,18 @@ class RobustnessMetrics(BaseModel):
     subperiod_metrics: dict[str, PeriodMetrics] = Field(default_factory=dict)
 
 
+class DailyPoint(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    trading_date: date
+    split: Literal[SplitMode.TRAIN, SplitMode.VALID, SplitMode.TEST]
+    nav: float = Field(gt=0)
+    benchmark_nav: float = Field(gt=0)
+    excess_return: float
+    drawdown: float = Field(ge=-1, le=0)
+    turnover: float = Field(ge=0)
+
+
 class BacktestSummary(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -63,3 +78,16 @@ class BacktestSummary(BaseModel):
     factor_ids: list[str] = Field(default_factory=list)
     feature_importance: dict[str, float] = Field(default_factory=dict)
     metadata: dict[str, Any] = Field(default_factory=dict)
+    daily: list[DailyPoint] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def check_daily(self) -> BacktestSummary:
+        if self.test is None and any(p.split == SplitMode.TEST for p in self.daily):
+            raise ValueError("Test series requires Test metrics")
+        order = [SplitMode.TRAIN, SplitMode.VALID, SplitMode.TEST]
+        for previous, point in zip(self.daily, self.daily[1:], strict=False):
+            if point.trading_date <= previous.trading_date:
+                raise ValueError("daily dates must increase strictly")
+            if order.index(point.split) < order.index(previous.split):
+                raise ValueError("daily splits must be chronological")
+        return self

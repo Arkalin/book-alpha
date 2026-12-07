@@ -1,0 +1,104 @@
+{
+  "exp_id": "demo",
+  "universe": "csi300",
+  "synthesis_mode": "equal_weight",
+  "train": {
+    "ic": null,
+    "icir": null,
+    "rank_ic": 0.035,
+    "rank_icir": null,
+    "quantile_5_monotonicity": null,
+    "quantile_10_monotonicity": null,
+    "long_short_annual_return": null,
+    "annual_return": null,
+    "excess_annual_return": null,
+    "information_ratio": null,
+    "sharpe": null,
+    "max_drawdown": -0.001,
+    "excess_max_drawdown": null,
+    "calmar": null,
+    "daily_turnover": 0.12
+  },
+  "valid": {
+    "ic": null,
+    "icir": null,
+    "rank_ic": 0.022,
+    "rank_icir": null,
+    "quantile_5_monotonicity": null,
+    "quantile_10_monotonicity": null,
+    "long_short_annual_return": null,
+    "annual_return": null,
+    "excess_annual_return": null,
+    "information_ratio": null,
+    "sharpe": null,
+    "max_drawdown": -0.001,
+    "excess_max_drawdown": null,
+    "calmar": null,
+    "daily_turnover": 0.12
+  },
+  "test": null,
+  "robustness": null,
+  "factor_ids": [
+    "scaled"
+  ],
+  "feature_importance": {},
+  "metadata": {
+    "is_mock": true
+  },
+  "daily": [
+    {
+      "trading_date": "2020-12-29",
+      "split": "train",
+      "nav": 1.001,
+      "benchmark_nav": 1.0,
+      "excess_return": 0.001,
+      "drawdown": 0.0,
+      "turnover": 0.12
+    },
+    {
+      "trading_date": "2020-12-30",
+      "split": "train",
+      "nav": 0.9999989999999999,
+      "benchmark_nav": 1.0,
+      "excess_return": -0.001,
+      "drawdown": -0.0010000000000000009,
+      "turnover": 0.12
+    },
+    {
+      "trading_date": "2020-12-31",
+      "split": "train",
+      "nav": 1.001998998,
+      "benchmark_nav": 1.0,
+      "excess_return": 0.002,
+      "drawdown": 0.0,
+      "turnover": 0.12
+    },
+    {
+      "trading_date": "2023-12-27",
+      "split": "valid",
+      "nav": 1.001,
+      "benchmark_nav": 1.0,
+      "excess_return": 0.001,
+      "drawdown": 0.0,
+      "turnover": 0.12
+    },
+    {
+      "trading_date": "2023-12-28",
+      "split": "valid",
+      "nav": 0.9999989999999999,
+      "benchmark_nav": 1.0,
+      "excess_return": -0.001,
+      "drawdown": -0.0010000000000000009,
+      "turnover": 0.12
+    },
+    {
+      "trading_date": "2023-12-29",
+      "split": "valid",
+      "nav": 1.001998998,
+      "benchmark_nav": 1.0,
+      "excess_return": 0.002,
+      "drawdown": 0.0,
+      "turnover": 0.12
+    }
+  ]
+}

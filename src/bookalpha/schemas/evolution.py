@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Literal
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -160,19 +160,83 @@ class ChapterCoverage(BaseModel):
     updated_at: datetime | None = None
 
 
+class RunPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["running", "paused", "failed", "completed"]
+    budget: int = Field(gt=0)
+    evaluated: int = Field(ge=0)
+
+    @model_validator(mode="after")
+    def check_budget(self) -> RunPayload:
+        if self.evaluated > self.budget:
+            raise ValueError("evaluated exceeds budget")
+        return self
+
+
+class RunManifest(RunPayload):
+    """Progress at the last durable checkpoint, not a count of generated nodes."""
+
+    schema_version: Literal[1] = 1
+    exp_id: str = Field(min_length=1)
+    ablation_name: str
+    is_mock: bool
+    last_event_id: str | None = None
+    resume_from_node_id: str | None = None
+
+    @model_validator(mode="after")
+    def check_cursor(self) -> RunManifest:
+        if self.status == "completed" and self.resume_from_node_id is not None:
+            raise ValueError("a completed run cannot have a resume cursor")
+        return self
+
+
+class GateSummary(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    passed: bool
+    reasons: list[str]
+
+
+class GatePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    gate: GateSummary
+
+
+class NodePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: NodeStatus
+    evaluated: int = Field(ge=0)
+
+
 class EventRecord(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    event_id: str
+    event_id: str = Field(min_length=1, pattern=r"^[^\r\n\x00]+$")
     exp_id: str
     timestamp: datetime
     stage: str
-    event_type: str
+    event_type: Literal["run_status", "node_status", "gate_evaluated"]
     seed_id: str | None = None
     node_id: str | None = None
     role: str | None = None
     message: str = ""
-    payload: dict[str, Any] = Field(default_factory=dict)
+    payload: RunPayload | NodePayload | GatePayload
+
+    @model_validator(mode="after")
+    def match_event(self) -> EventRecord:
+        expected = {
+            "run_status": RunPayload,
+            "node_status": NodePayload,
+            "gate_evaluated": GatePayload,
+        }
+        if not isinstance(self.payload, expected[self.event_type]):
+            raise ValueError("event_type does not match payload")
+        if self.event_type != "run_status" and not self.node_id:
+            raise ValueError("node and gate events require node_id")
+        return self
 
 
 class RoleUsage(BaseModel):

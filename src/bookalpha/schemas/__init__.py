@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .backtest import BacktestSummary, PeriodMetrics, RobustnessMetrics, SynthesisMode
+from .backtest import BacktestSummary, DailyPoint, PeriodMetrics, RobustnessMetrics, SynthesisMode
 from .common import (
     AUXILIARY_FIELDS,
     AVAILABLE_FIELDS,
@@ -39,10 +39,15 @@ from .evolution import (
     EventRecord,
     EvolutionNode,
     ExperienceEntry,
+    GatePayload,
+    GateSummary,
     HypothesisSpec,
+    NodePayload,
     RevisionExtension,
     RevisionPlan,
     RoleUsage,
+    RunManifest,
+    RunPayload,
     SourceClaim,
     UsageSummary,
 )
@@ -69,6 +74,7 @@ __all__ = [
     "CreativeExtension",
     "CriticDecision",
     "CriticReview",
+    "DailyPoint",
     "DecaySymptom",
     "DerivationType",
     "DiagnosisReport",
@@ -79,12 +85,15 @@ __all__ = [
     "ExperienceEntry",
     "FactorFamily",
     "FitnessBreakdown",
+    "GatePayload",
     "GateResult",
+    "GateSummary",
     "HealthCheckResult",
     "HorizonDecayMetrics",
     "HypothesisSpec",
     "KnowledgeCard",
     "LibraryType",
+    "NodePayload",
     "NodeStatus",
     "NoveltyMetrics",
     "PeriodMetrics",
@@ -95,6 +104,8 @@ __all__ = [
     "RevisionPlan",
     "RobustnessMetrics",
     "RoleUsage",
+    "RunManifest",
+    "RunPayload",
     "SandboxReport",
     "SourceClaim",
     "SplitDiagnosisMetrics",

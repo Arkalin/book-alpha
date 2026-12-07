@@ -236,19 +236,19 @@ stateDiagram-v2
        view: Literal["mechanism_card", "raw_chunk"] = "mechanism_card",
        include_proxyable: bool = True,
        top_k: int = 5,
-   ) -> list[dict]: ...
+   ) -> list[RetrievalResult]: ...
 
    def search_remediation(
        symptoms: list[str],
        query: str,
        top_k: int = 5,
-   ) -> list[dict]: ...
+   ) -> list[RetrievalResult]: ...
 
    def get_chapter_context(
        chunk_id: str,
        window: int = 1,
        include_raw_formula: bool = True,
-   ) -> dict: ...
+   ) -> ChapterContext: ...
    ```
    - `Researcher` 主调 `search_alpha_ideas`（默认 `view="mechanism_card"` 遮蔽常数与成套公式），亦可按需调用 `search_remediation` 在初始构思阶段融入去噪或风险调整思想。
    - `Diagnostician` 主调 `search_remediation`，当常规后处理收益枯竭或信号偏弱时，可跨库调用 `search_alpha_ideas` 引入互补条件信号。
@@ -410,6 +410,8 @@ $$S(f) = \text{RankICIR}_{\text{valid}} + 0.5\,\text{RankICIR}_{\text{resid,vali
 
 | 文件名 | 格式 | 核心内容 |
 | --- | --- | --- |
+| `manifest.json` | JSON | `RunManifest`：版本、实验与消融组、是否为 Mock、状态、评估预算和恢复游标 |
+| `backtest/<universe>_<synthesis_mode>.json` | JSON | `BacktestSummary`：分段汇总及有序的 `daily` 净值、基准、超额收益、回撤与换手 |
 | `evolution_tree.jsonl` | JSONL | 节点全量记录：`node_id`, `seed_id`, `parent_id`, `base_node_id`, `iteration`, `action`, `reverted_from`, `derivation_type`, `source_claim`, `creative_extension`, `critic_review`, `reject_reason_category`, `rag_citations`, `novelty_metrics`（`max_corr_alpha158`, `ast_dist_to_source`）, `code`, `code_diff`, `sandbox_report`, `diagnosis`, `fitness_score`, `status` |
 | `experience_memory.jsonl` | JSONL | `factor_family + decay_symptoms + revision_type → delta_fitness / outcome`，按相似度摘要回注上下文 |
 | `chapter_coverage.json` | JSON | 各书章节已探索次数与入池率，**仅作软性去扎堆提示**，与因子池相关性空白区共同引导选题 |
@@ -527,6 +529,8 @@ book-alpha/
 ---
 
 ## 6. 模块职责与接口依赖
+
+并行开发时使用[协作指南与 v1 交付契约](parallel-development.md)中的合成行情、双库工具和示例实验。Mock 不替代真实实验验收。
 
 各模块以 4 个核心契约（`ChunkMetadata/KnowledgeCard`、`compute_factor`、`DiagnosisReport`、`EvolutionNode`）解耦，支持基于 Mock 数据并行开发与独立单测：
 

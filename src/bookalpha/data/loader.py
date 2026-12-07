@@ -45,6 +45,16 @@ def load_market_data(
     )
 
 
+def load_alpha158(
+    config: BaseConfig,
+    *,
+    universe: str | None = None,
+    mode: SplitMode = SplitMode.EVOLUTION,
+) -> pd.DataFrame:
+    """Return 158 named features on exactly the load_market_data index for this split."""
+    raise NotImplementedError("bookalpha.data.loader.load_alpha158 is planned for M1.")
+
+
 def compute_forward_returns(
     df: pd.DataFrame,
     *,

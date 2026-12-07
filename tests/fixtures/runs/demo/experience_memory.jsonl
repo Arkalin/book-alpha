@@ -1,0 +1,1 @@
+{"entry_id":"lesson-1","exp_id":"demo","node_id":"scaled","factor_family":"reversal","decay_symptoms":["FAST_HORIZON_DECAY","COST_EROSION","HIGH_REDUNDANCY"],"revision_type":"scale","derivation_type":"structural_twist","delta_fitness":0.12000000000000001,"outcome":"ACCEPTED","lesson":"Scaling reduced redundancy in the synthetic example.","created_at":null}

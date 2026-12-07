@@ -1,0 +1,11 @@
+{
+  "status": "completed",
+  "budget": 2,
+  "evaluated": 2,
+  "schema_version": 1,
+  "exp_id": "demo",
+  "ablation_name": "full",
+  "is_mock": true,
+  "last_event_id": "event-7",
+  "resume_from_node_id": null
+}

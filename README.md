@@ -88,17 +88,23 @@ book-alpha/
 
 ## 环境配置
 
-- **Python**：3.10+（推荐 `3.10` 或 `3.11`，以兼容 Qlib 与科学计算依赖）
+> **并行开发入口**：[模块分工、共享契约和 Mock 替换指南](docs/parallel-development.md)。安装开发依赖后即可离线运行，无需配置 API、Qlib、书籍或真实行情。[示例实验](tests/fixtures/runs/demo/)只含合成数据。
+
+- **Python**：3.10 或 3.11（推荐 3.11）
 - **Node.js**：18+（仅运行 `frontend/` 看板时需要）
 - **硬件要求**：普通笔记本 CPU 即可完成回测与实验（LLM、Embedding、Rerank 均通过 OpenAI 兼容 API 调用；PDF 公式解析可使用 MinerU 云端 API 或离线预处理后共享 Markdown）
 
 ```bash
-# 1. 创建虚拟环境并安装 Python 依赖（待 pyproject.toml 就绪后执行）
+# 1. 创建虚拟环境并安装 Python 依赖
 python -m venv .venv
 source .venv/bin/activate        # Windows: .venv\Scripts\activate
 pip install -e ".[dev]"
 
-# 2. 配置 API Key（复制模板并填入真实密钥）
+# 2. 离线验证；生成 runs/demo/，已有同名目录时请更换 --exp-id
+python -m pytest tests/contracts tests/test_mock_pipeline.py
+python -m bookalpha.testing.demo --exp-id demo
+
+# 3. 仅接入真实外部服务时配置 API Key
 cp .env.example .env
 # 需配置项：
 #   LLM_BASE_URL=...
@@ -107,7 +113,7 @@ cp .env.example .env
 #   EMBED_API_KEY=...
 #   RERANK_API_KEY=...
 
-# 3. 安装前端依赖（可选，用于启动 Web 看板）
+# 4. M5 初始化 frontend/package.json 后再安装前端依赖
 cd frontend && npm install && cd ..
 ```
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .common import DecaySymptom, FactorFamily, LibraryType, Transferability
 
@@ -77,6 +77,14 @@ class RetrievalResult(BaseModel):
     is_card: bool = False
     view: Literal["mechanism_card", "raw_chunk"] = "mechanism_card"
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def check_view(self) -> RetrievalResult:
+        if self.view == "mechanism_card" and self.text is not None:
+            raise ValueError("mechanism_card must not expose raw text")
+        if self.view == "raw_chunk" and not (self.text and self.text.strip()):
+            raise ValueError("raw_chunk requires source text")
+        return self
 
 
 class ChapterContext(BaseModel):

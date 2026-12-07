@@ -1,0 +1,14 @@
+{
+  "exp_id": "demo",
+  "entries": [
+    {
+      "library_type": "alpha_idea",
+      "book": "Synthetic Notes",
+      "chapter": "Pressure",
+      "explored_count": 3,
+      "accepted_count": 1,
+      "acceptance_rate": 0.3333333333333333
+    }
+  ],
+  "updated_at": null
+}
