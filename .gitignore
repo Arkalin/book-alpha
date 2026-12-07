@@ -1,0 +1,40 @@
+# 本地密钥与环境配置
+.env
+.env.*
+!.env.example
+
+# 行情、书籍语料与检索索引（保留 src/bookalpha/data/ 源码）
+/data/
+/indexes/
+*.faiss
+
+# 实验记录与导出报告
+/runs/
+/mlruns/
+/reports/
+*.log
+
+# Python 环境、构建与测试缓存
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+/build/
+/dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+.ipynb_checkpoints/
+
+# 前端依赖与构建产物
+node_modules/
+/frontend/dist/
+/frontend/.vite/
+*.tsbuildinfo
+
+# macOS
+.DS_Store
