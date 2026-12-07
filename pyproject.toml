@@ -1,0 +1,58 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "bookalpha"
+version = "0.1.0"
+description = "Autonomous alpha factor evolution with dual-library book RAG and 6D IC decay diagnostics"
+readme = "README.md"
+requires-python = ">=3.10,<3.12"
+dependencies = [
+    "numpy>=1.26,<3",
+    "pandas>=2.1,<3",
+    "scipy>=1.11,<2",
+    "pydantic>=2.7,<3",
+    "pyyaml>=6.0,<7",
+    "python-dotenv>=1.0,<2",
+]
+
+[project.optional-dependencies]
+agents = ["langgraph", "langchain-core", "openai", "httpx", "tenacity"]
+rag = ["faiss-cpu", "rank-bm25", "jieba"]
+backtest = ["pyqlib", "lightgbm", "scikit-learn", "statsmodels", "shap"]
+backend = ["fastapi", "uvicorn[standard]", "sse-starlette"]
+parse = ["docling"]
+report = ["matplotlib", "seaborn", "tabulate"]
+dev = ["pytest", "pytest-cov", "ruff", "mypy", "types-PyYAML", "httpx"]
+all = ["bookalpha[agents,rag,backtest,backend,report]"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/bookalpha"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+src = ["src", "scripts", "backend", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.mypy]
+python_version = "3.11"
+mypy_path = "src"
+packages = ["bookalpha"]
+warn_return_any = true
+warn_unused_configs = true
+disallow_untyped_defs = true
+check_untyped_defs = true
+no_implicit_optional = true
+
+[[tool.mypy.overrides]]
+module = ["pandas", "pandas.*", "scipy", "scipy.*"]
+ignore_missing_imports = true

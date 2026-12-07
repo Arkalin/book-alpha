@@ -1,0 +1,12 @@
+includes:
+  - ../base.yaml
+  - ../llm.yaml
+  - ../rag.yaml
+  - ../evolution.yaml
+  - ../backtest.yaml
+evolution:
+  ablation_name: "no_rag"
+  use_idea_rag: false
+  use_remediation_rag: false
+  use_6d_diagnosis: true
+  max_iter_per_seed: 4

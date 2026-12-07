@@ -38,3 +38,6 @@ node_modules/
 
 # macOS
 .DS_Store
+
+# 骨架阶段的本地 uv 锁文件
+uv.lock

@@ -1,0 +1,38 @@
+backtest:
+  strategies:
+    csi300:
+      topk: 30
+      n_drop: 5
+    csi500:
+      topk: 50
+      n_drop: 8
+  matching:
+    execution_price: "open"
+    signal_delay_days: 1
+    enable_limit_filter: true
+    enable_suspension_filter: true
+    enforce_t_plus_1: true
+  costs:
+    buy_commission: 0.0003
+    sell_commission: 0.0003
+    stamp_duty: 0.0005
+    stamp_duty_sensitivity: 0.0010
+    slippage: 0.0005
+  synthesis:
+    rolling_icir_window: 120
+    rolling_icir_lag: 6
+    winsorize_mad_n: 3.0
+    lgbm_params:  # DRAFT: freeze before formal ablation
+      objective: "regression"  # DRAFT: freeze before formal ablation
+      learning_rate: 0.05  # DRAFT: freeze before formal ablation
+      num_leaves: 31  # DRAFT: freeze before formal ablation
+      min_data_in_leaf: 20  # DRAFT: freeze before formal ablation
+  stats:
+    fdr_alpha: 0.05  # DRAFT: freeze before formal ablation
+    extreme_subperiods:  # DRAFT: freeze before formal ablation
+      - name: "2024_early_quant_drawdown"
+        start_date: "2024-01-01"
+        end_date: "2024-02-29"
+      - name: "2024_september_rally"
+        start_date: "2024-09-18"
+        end_date: "2024-10-15"

@@ -1,0 +1,52 @@
+evolution:
+  ablation_name: "full"
+  use_idea_rag: true
+  use_remediation_rag: true
+  use_6d_diagnosis: true
+  budget: 50
+  max_iter_per_seed: 4
+  max_critic_retries: 1
+  max_coder_retries: 3
+  exploration_quotas:
+    single_source: 0.45  # DRAFT: freeze before formal ablation
+    cross_synthesis: 0.30  # DRAFT: freeze before formal ablation
+    first_principles: 0.25  # DRAFT: freeze before formal ablation
+  fitness:
+    lambda_decay: 0.30  # DRAFT: freeze before formal ablation
+    lambda_to: 0.20  # DRAFT: freeze before formal ablation
+    lambda_cplx: 0.005  # DRAFT: freeze before formal ablation
+    lambda_corr: 0.50  # DRAFT: freeze before formal ablation
+    ast_node_baseline: 80  # DRAFT: freeze before formal ablation
+    epsilon: 1.0e-4  # DRAFT: freeze before formal ablation
+    corr_penalty_threshold: 0.50  # DRAFT: freeze before formal ablation
+    resid_icir_weight: 0.50  # DRAFT: freeze before formal ablation
+  gate:
+    min_valid_rank_ic: 0.020  # DRAFT: freeze before formal ablation
+    min_valid_rank_icir: 0.20  # DRAFT: freeze before formal ablation
+    min_valid_resid_rank_ic: 0.012  # DRAFT: freeze before formal ablation
+    require_positive_long_excess: true  # DRAFT: freeze before formal ablation
+    max_pool_corr: 0.70  # DRAFT: freeze before formal ablation
+    require_sign_consistency: true  # DRAFT: freeze before formal ablation
+  symptom_thresholds:
+    overfit_retention_min: 0.50  # DRAFT: freeze before formal ablation
+    temporal_slope_min: -0.001  # DRAFT: freeze before formal ablation
+    fast_decay_halflife_max: 3.0  # DRAFT: freeze before formal ablation
+    slow_lag_ar1_min: 0.95  # DRAFT: freeze before formal ablation
+    regime_ic_spread_min: 0.025  # DRAFT: freeze before formal ablation
+    high_vol_ic_max: -0.005  # DRAFT: freeze before formal ablation
+    style_resid_retention_min: 0.50  # DRAFT: freeze before formal ablation
+    industry_top1_share_max: 0.35  # DRAFT: freeze before formal ablation
+    cost_sharpe_drop_max: 0.50  # DRAFT: freeze before formal ablation
+    limit_ic_loss_max: 0.010  # DRAFT: freeze before formal ablation
+    outlier_ic_gap_max: 0.015  # DRAFT: freeze before formal ablation
+    long_excess_share_min: 0.25  # DRAFT: freeze before formal ablation
+    monotonicity_spearman_min: 0.50  # DRAFT: freeze before formal ablation
+    high_redundancy_corr: 0.70  # DRAFT: freeze before formal ablation
+  sandbox:
+    timeout_seconds: 30
+    memory_limit_mb: 2048  # DRAFT: freeze before formal ablation
+    min_coverage: 0.70
+    min_cross_sectional_std: 1.0e-8
+    dynamic_sample_instruments: 30
+    dynamic_sample_dates: 200
+    dynamic_atol: 1.0e-8

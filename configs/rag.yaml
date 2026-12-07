@@ -1,0 +1,25 @@
+rag:
+  parser:
+    backend: "docling"
+    fallback_backend: "mineru"
+  chunking:
+    target_min_tokens: 600
+    target_max_tokens: 1000
+    overlap_tokens: 100
+    preserve_formulas: true
+    preserve_tables: true
+  libraries:
+    alpha_idea_raw_dir: "data/raw_books/alpha_idea"
+    remediation_raw_dir: "data/raw_books/remediation"
+    alpha_idea_index_dir: "indexes/alpha_idea"
+    remediation_index_dir: "indexes/remediation"
+  retrieval:
+    formula_list_downweight: 0.7  # DRAFT: freeze before formal ablation
+    rrf_k: 60  # DRAFT: freeze before formal ablation
+    rerank_candidates: 20  # DRAFT: freeze before formal ablation
+    top_k: 5  # DRAFT: freeze before formal ablation
+    direct_quota: 3  # DRAFT: freeze before formal ablation
+    proxyable_quota: 2  # DRAFT: freeze before formal ablation
+    default_view: "mechanism_card"
+    include_proxyable: true
+    filter_non_transferable: true

@@ -1,0 +1,50 @@
+llm:
+  provider:
+    protocol: "openai_compatible"
+    base_url_env: "LLM_BASE_URL"
+    api_key_env: "LLM_API_KEY"
+  embedding:
+    base_url_env: "EMBED_BASE_URL"
+    api_key_env: "EMBED_API_KEY"
+    model: "BAAI/bge-m3"
+    timeout_seconds: 60  # DRAFT: freeze before formal ablation
+    max_retries: 3  # DRAFT: freeze before formal ablation
+  rerank:
+    base_url_env: "RERANK_BASE_URL"
+    api_key_env: "RERANK_API_KEY"
+    model: "BAAI/bge-reranker-v2-m3"
+    timeout_seconds: 60  # DRAFT: freeze before formal ablation
+    max_retries: 3  # DRAFT: freeze before formal ablation
+  parser_api:
+    mineru_api_key_env: "MINERU_API_KEY"
+  roles:
+    researcher:
+      model: "gpt-4.1"  # DRAFT: freeze before formal ablation
+      temperature: 0.7  # DRAFT: freeze before formal ablation
+      max_tokens: 4096  # DRAFT: freeze before formal ablation
+      timeout_seconds: 120  # DRAFT: freeze before formal ablation
+      max_retries: 3  # DRAFT: freeze before formal ablation
+    critic:
+      model: "gpt-4.1-mini"  # DRAFT: freeze before formal ablation
+      temperature: 0.2  # DRAFT: freeze before formal ablation
+      max_tokens: 2048  # DRAFT: freeze before formal ablation
+      timeout_seconds: 60  # DRAFT: freeze before formal ablation
+      max_retries: 3  # DRAFT: freeze before formal ablation
+    coder:
+      model: "gpt-4.1-mini"  # DRAFT: freeze before formal ablation
+      temperature: 0.2  # DRAFT: freeze before formal ablation
+      max_tokens: 4096  # DRAFT: freeze before formal ablation
+      timeout_seconds: 120  # DRAFT: freeze before formal ablation
+      max_retries: 3  # DRAFT: freeze before formal ablation
+    diagnostician:
+      model: "gpt-4.1"  # DRAFT: freeze before formal ablation
+      temperature: 0.3  # DRAFT: freeze before formal ablation
+      max_tokens: 4096  # DRAFT: freeze before formal ablation
+      timeout_seconds: 120  # DRAFT: freeze before formal ablation
+      max_retries: 3  # DRAFT: freeze before formal ablation
+    offline_tagger:
+      model: "gpt-4.1-mini"  # DRAFT: freeze before formal ablation
+      temperature: 0.0  # DRAFT: freeze before formal ablation
+      max_tokens: 2048  # DRAFT: freeze before formal ablation
+      timeout_seconds: 60  # DRAFT: freeze before formal ablation
+      max_retries: 3  # DRAFT: freeze before formal ablation

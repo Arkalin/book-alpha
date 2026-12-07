@@ -1,0 +1,28 @@
+base:
+  paths:
+    data_dir: "data"
+    qlib_dir: "data/qlib_cn"
+    raw_books_dir: "data/raw_books"
+    indexes_dir: "indexes"
+    runs_dir: "runs"
+    reports_dir: "reports"
+  universe:
+    primary: "csi300"
+    generalization: ["csi500"]
+    use_dynamic_constituents: true
+  splits:
+    train:
+      start_date: "2016-01-01"
+      end_date: "2020-12-31"
+    valid:
+      start_date: "2021-01-01"
+      end_date: "2023-12-31"
+    test:
+      start_date: "2024-01-01"
+      end_date: "2025-12-31"
+  labels:
+    primary_horizon: 5
+    diagnostic_horizons: [1, 2, 3, 5, 10, 20]
+    expression_template: "Ref($open, -{h_plus_1})/Ref($open, -1) - 1"
+    enforce_valid_end_mask: true
+  random_seed: 42  # DRAFT: freeze before formal ablation
