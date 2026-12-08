@@ -410,6 +410,20 @@ def test_evolution_ablations(
         assert degraded.diagnosis.gate.reasons == ["Scripted fine-grained gate reason"]
 
 
+def test_live_demo_completes_one_seed_with_the_requested_topic(offline: OfflineRun) -> None:
+    config = offline.config(budget=3)
+    offline.script(codes=[factors.SCALED], scores=[(0.8, True, 1)])
+    run_dir = graph.run_single_seed_demo(config, exp_id=EXP_ID, topic="opening liquidity")
+    manifest = memory.load_manifest(run_dir)
+    assert (manifest.status, manifest.evaluated, manifest.ablation_name) == (
+        "completed", 1, "live_demo"
+    )
+    assert config.evolution.ablation_name != manifest.ablation_name
+    calls = offline.role_calls("researcher")
+    assert calls.call_count == 1 and "opening liquidity" in calls.call_args.kwargs["user_prompt"]
+    assert memory.load_events(run_dir)[-1].stage == "finish"
+
+
 def test_no_evolution_ends_each_seed_after_one_evaluation(offline: OfflineRun) -> None:
     config = offline.config("no_evolution")
     assert config.evolution.max_iter_per_seed == 1

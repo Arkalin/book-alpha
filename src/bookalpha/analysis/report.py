@@ -180,7 +180,7 @@ def collect(runs: Path, mock_only: bool) -> Analysis:
         root = path.parent
         if m.exp_id != root.name:
             raise ValueError(f"{path}: run identity mismatch")
-        if m.is_mock != mock_only or m.status != "completed":
+        if m.is_mock != mock_only or m.status != "completed" or m.ablation_name == "live_demo":
             result.excluded.append(f"{m.exp_id} (mock={m.is_mock}, status={m.status})")
             continue
         nodes = []

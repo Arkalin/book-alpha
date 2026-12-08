@@ -190,6 +190,7 @@ def run_researcher(
     config: EvolutionConfig,
     services: EvolutionServices,
     exploration_mode: ExplorationMode,
+    topic: str | None = None,
     coverage: ChapterCoverage | None = None,
     experiences: Sequence[ExperienceEntry] = (),
     pool_factor_ids: Sequence[str] = (),
@@ -199,7 +200,7 @@ def run_researcher(
 ) -> HypothesisSpec:
     mask_symptoms = not config.use_6d_diagnosis
     selected = select_relevant_experiences(experiences, mask_symptoms=mask_symptoms)
-    context = {
+    context: dict[str, object] = {
         "exploration_mode": exploration_mode if config.use_idea_rag else "first_principles",
         "pool_factor_ids": list(pool_factor_ids),
         "experiences": _experience_context(selected, mask_symptoms=mask_symptoms),
@@ -207,6 +208,8 @@ def run_researcher(
             review.model_dump(mode="json") for review in prior_critic_feedback
         ],
     }
+    if topic:
+        context["research_topic"] = topic
     user_prompt = _json(context)
     if coverage is not None:
         user_prompt += "\n\n" + format_chapter_coverage_hint(coverage)

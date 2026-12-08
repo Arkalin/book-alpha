@@ -106,7 +106,12 @@ def _robustness(
 
 def _load_frozen(run: Path) -> tuple[RunManifest, ExperimentConfig, list[EvolutionNode]]:
     manifest = RunManifest.model_validate_json((run / "manifest.json").read_bytes())
-    if manifest.exp_id != run.name or manifest.is_mock or manifest.status != "completed":
+    if (
+        manifest.exp_id != run.name
+        or manifest.is_mock
+        or manifest.status != "completed"
+        or manifest.ablation_name == "live_demo"
+    ):
         raise ValueError(f"{run}: final evaluation requires a completed real experiment")
     cfg = load_experiment_config(run / "config_snapshot.yaml")
     if not cfg.config_frozen:

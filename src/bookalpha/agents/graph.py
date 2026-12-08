@@ -428,6 +428,7 @@ def build_evolution_graph(
             config=evolution,
             services=ctx.services,
             exploration_mode=mode,
+            topic=ctx.demo_topic,
             coverage=ctx.coverage,
             experiences=ctx.experiences,
             pool_factor_ids=list(ctx.pool_factors),
@@ -1075,6 +1076,8 @@ def _run_evolution_loop(
     resume: bool = False,
     services: EvolutionServices | None = None,
     on_event: EventCallback | None = None,
+    single_seed: bool = False,
+    topic: str | None = None,
 ) -> Path:
     if (
         not exp_id.strip()
@@ -1094,6 +1097,8 @@ def _run_evolution_loop(
             resume=resume,
             services=services,
             on_event=on_event,
+            single_seed=single_seed,
+            topic=topic,
         )
 
 
@@ -1105,6 +1110,8 @@ def _run_locked_evolution_loop(
     resume: bool,
     services: EvolutionServices | None,
     on_event: EventCallback | None,
+    single_seed: bool,
+    topic: str | None,
 ) -> Path:
     evolution = config.evolution
     budget = evolution.budget
@@ -1120,6 +1127,7 @@ def _run_locked_evolution_loop(
     ctx = _load_runtime_context(
         config, resolved_services, exp_id=exp_id, run_dir=run_dir, on_event=on_event
     )
+    ctx.demo_topic = topic
     initial_state: SeedGraphState | None = None
     consecutive_non_evaluated = 0
     if manifest is None:
@@ -1198,6 +1206,8 @@ def _run_locked_evolution_loop(
             last_event_id = result.get("last_event_id") or last_event_id
             _save_run_summaries(ctx)
             _save_run_manifest(ctx, status="running", last_event_id=last_event_id)
+            if single_seed:
+                break
             seed_index = _seed_index(initial_state) + 1
             initial_state = None
     except (KeyboardInterrupt, Exception) as error:
@@ -1220,7 +1230,7 @@ def _run_locked_evolution_loop(
         )
         raise
 
-    if ctx.evaluated < budget:
+    if ctx.evaluated < budget and not single_seed:
         message = (
             "Circuit breaker tripped: 5 consecutive seeds finished without any valid evaluation."
         )
@@ -1233,3 +1243,12 @@ def _run_locked_evolution_loop(
 def run_evolution_loop(config: ExperimentConfig, *, exp_id: str, resume: bool = False) -> Path:
     """Run an evolution experiment and return its artifact directory."""
     return _run_evolution_loop(config, exp_id=exp_id, resume=resume)
+
+
+def run_single_seed_demo(
+    config: ExperimentConfig, *, exp_id: str, topic: str | None = None
+) -> Path:
+    """Finish exactly one seed, including rejected seeds, without starting a batch."""
+    demo = config.model_copy(deep=True)
+    demo.evolution.ablation_name = "live_demo"
+    return _run_evolution_loop(demo, exp_id=exp_id, single_seed=True, topic=topic)
