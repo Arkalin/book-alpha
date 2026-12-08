@@ -28,9 +28,9 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 
-import { getEvolutionNode, getEvolutionTree } from "../api/client";
+import { getEvolutionNode, getEvolutionTree, getRagChunk } from "../api/client";
 import { CodeDiffViewer } from "../components/CodeDiffViewer";
-import { LatexFormula } from "../components/LatexFormula";
+import { LatexFormula, RichFormulaText } from "../components/LatexFormula";
 import {
   DerivationBadge,
   NodeStatusBadge,
@@ -44,6 +44,7 @@ import {
   type EvolutionNode,
   type EvolutionTreeResponse,
   type NodeStatus,
+  type RagChunkResponse,
 } from "../types/api";
 import {
   DERIVATION_LABELS,
@@ -299,6 +300,8 @@ export function EvolutionExplorerView({
   const [nodeDetail, setNodeDetail] = useState<EvolutionNode | null>(null);
   const [drawerTab, setDrawerTab] = useState<DrawerTab>("hypothesis");
   const [expandedClaims, setExpandedClaims] = useState<Record<string, boolean>>({});
+  const [chunkCache, setChunkCache] = useState<Record<string, RagChunkResponse>>({});
+  const [loadingChunks, setLoadingChunks] = useState<Record<string, boolean>>({});
   const [seedFilter, setSeedFilter] = useState<string>("all");
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [derivationFilter, setDerivationFilter] = useState<string>("all");
@@ -365,6 +368,66 @@ export function EvolutionExplorerView({
       cancelled = true;
     };
   }, [expId, selectedNodeId, tree]);
+
+  useEffect(() => {
+    if (!nodeDetail || nodeDetail.source_claim.length === 0) return;
+    let cancelled = false;
+    const missingIds = Array.from(
+      new Set(
+        nodeDetail.source_claim
+          .map((c) => c.chunk_id)
+          .filter((id) => !chunkCache[id] && !loadingChunks[id]),
+      ),
+    );
+    if (missingIds.length === 0) return;
+
+    setLoadingChunks((prev) => {
+      const next = { ...prev };
+      for (const id of missingIds) next[id] = true;
+      return next;
+    });
+
+    for (const chunkId of missingIds) {
+      getRagChunk(chunkId)
+        .then((res) => {
+          if (cancelled) return;
+          setChunkCache((prev) => ({ ...prev, [chunkId]: res }));
+        })
+        .catch((err: unknown) => {
+          if (cancelled) return;
+          setChunkCache((prev) => ({
+            ...prev,
+            [chunkId]: {
+              chunk_id: chunkId,
+              available: false,
+              book: null,
+              chapter: null,
+              page: null,
+              citation: null,
+              mechanism_summary: null,
+              raw_text: null,
+              has_formula: false,
+              previous_chunks: [],
+              next_chunks: [],
+              unavailable_reason:
+                err instanceof Error ? err.message : "无法读取本地 RAG 原文索引。",
+            },
+          }));
+        })
+        .finally(() => {
+          if (cancelled) return;
+          setLoadingChunks((prev) => {
+            const next = { ...prev };
+            delete next[chunkId];
+            return next;
+          });
+        });
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [nodeDetail, chunkCache, loadingChunks]);
 
   const seeds = useMemo(() => {
     const set = new Set<string>();
@@ -760,6 +823,14 @@ export function EvolutionExplorerView({
                       nodeDetail.source_claim.map((claim) => {
                         const key = `${nodeDetail.node_id}:${claim.chunk_id}`;
                         const expanded = expandedClaims[key] ?? true;
+                        const excerpt = chunkCache[claim.chunk_id];
+                        const isChunkLoading = Boolean(loadingChunks[claim.chunk_id]);
+                        const verifiedBook = excerpt?.available ? excerpt.book ?? claim.book : claim.book;
+                        const verifiedChapter = excerpt?.available
+                          ? excerpt.chapter ?? claim.chapter
+                          : claim.chapter;
+                        const verifiedPage = excerpt?.available ? excerpt.page ?? claim.page : claim.page;
+
                         return (
                           <div
                             key={claim.chunk_id}
@@ -777,15 +848,40 @@ export function EvolutionExplorerView({
                               className="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left"
                             >
                               <div className="min-w-0">
-                                <div className="font-semibold">
-                                  {claim.book}
-                                  {claim.chapter ? ` · ${claim.chapter}` : ""} · p.{claim.page}
+                                <div className="flex flex-wrap items-center gap-1.5 font-semibold">
+                                  <span>
+                                    {verifiedBook}
+                                    {verifiedChapter ? ` · ${verifiedChapter}` : ""} · p.
+                                    {verifiedPage}
+                                  </span>
+                                  {excerpt?.available ? (
+                                    <span
+                                      className="rounded px-1.5 py-0.5 text-[10px] font-semibold"
+                                      style={{
+                                        background: "var(--positive-soft)",
+                                        color: "var(--positive)",
+                                      }}
+                                    >
+                                      原文已核验
+                                    </span>
+                                  ) : (
+                                    <span
+                                      className="rounded px-1.5 py-0.5 text-[10px] font-semibold"
+                                      style={{
+                                        background: "var(--warning-soft)",
+                                        color: "var(--warning)",
+                                      }}
+                                    >
+                                      {isChunkLoading ? "核验原文中…" : "仅显示摘要（原文不可用）"}
+                                    </span>
+                                  )}
                                 </div>
                                 <div
                                   className="font-mono text-[10px]"
                                   style={{ color: "var(--text-muted)" }}
                                 >
                                   chunk_id: {claim.chunk_id}
+                                  {excerpt?.citation ? ` · ${excerpt.citation}` : ""}
                                 </div>
                               </div>
                               {expanded ? (
@@ -796,13 +892,61 @@ export function EvolutionExplorerView({
                             </button>
                             {expanded && (
                               <div
-                                className="border-t px-3 py-2.5 leading-relaxed"
+                                className="space-y-2.5 border-t px-3 py-2.5"
                                 style={{
                                   borderColor: "var(--border-subtle)",
                                   color: "var(--text-secondary)",
                                 }}
                               >
-                                {claim.summary}
+                                {excerpt?.available && excerpt.raw_text ? (
+                                  <div
+                                    className="rounded-lg border p-2.5"
+                                    style={{
+                                      background: "var(--bg-surface)",
+                                      borderColor:
+                                        "color-mix(in srgb, var(--positive) 35%, transparent)",
+                                    }}
+                                  >
+                                    <div
+                                      className="mb-1 text-[10px] font-semibold uppercase tracking-wide"
+                                      style={{ color: "var(--positive)" }}
+                                    >
+                                      书籍原文摘录（p.{verifiedPage}，含公式）
+                                    </div>
+                                    <RichFormulaText
+                                      text={excerpt.raw_text}
+                                      className="text-xs"
+                                    />
+                                  </div>
+                                ) : (
+                                  <div
+                                    className="rounded-lg border px-2.5 py-1.5 text-[11px]"
+                                    style={{
+                                      background: "var(--warning-soft)",
+                                      borderColor:
+                                        "color-mix(in srgb, var(--warning) 35%, transparent)",
+                                      color: "var(--warning)",
+                                    }}
+                                  >
+                                    {isChunkLoading
+                                      ? "正在按 chunk_id 检索书籍原文与公式…"
+                                      : `原文索引不可用（${
+                                          excerpt?.unavailable_reason ?? "本地 RAG 索引未就绪"
+                                        }），下方展示的是研究员转述摘要而非原书原文。`}
+                                  </div>
+                                )}
+
+                                <div>
+                                  <div
+                                    className="mb-0.5 text-[10px] font-semibold uppercase tracking-wide"
+                                    style={{ color: "var(--text-muted)" }}
+                                  >
+                                    {excerpt?.available
+                                      ? "研究员转述摘要（source_claim.summary）"
+                                      : "研究员转述摘要（非原书原文）"}
+                                  </div>
+                                  <p className="leading-relaxed">{claim.summary}</p>
+                                </div>
                               </div>
                             )}
                           </div>

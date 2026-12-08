@@ -517,3 +517,29 @@ export interface DemoRunResponse {
   source_exp_id: string | null;
   fallback_reason: string | null;
 }
+
+export interface ChunkExcerptItem {
+  chunk_id: string;
+  book: string;
+  chapter: string;
+  page: number;
+  citation: string | null;
+  mechanism_summary: string;
+  text: string;
+  has_formula: boolean;
+}
+
+export interface RagChunkResponse {
+  chunk_id: string;
+  available: boolean;
+  book: string | null;
+  chapter: string | null;
+  page: number | null;
+  citation: string | null;
+  mechanism_summary: string | null;
+  raw_text: string | null;
+  has_formula: boolean;
+  previous_chunks: ChunkExcerptItem[];
+  next_chunks: ChunkExcerptItem[];
+  unavailable_reason: string | null;
+}

@@ -7,6 +7,7 @@ import {
   RotateCcw,
   Terminal,
   WifiOff,
+  XCircle,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
@@ -28,6 +29,8 @@ interface LiveDemoViewProps {
   onInspectNode: (expId: string, nodeId: string) => void;
 }
 
+type ConnectionState = "idle" | "connecting" | "streaming" | "completed" | "error";
+
 const PIPELINE_STAGES = [
   { id: "start", label: "Start", desc: "初始化预算与记忆" },
   { id: "hypothesis", label: "Hypothesis & Critic", desc: "提案与两层蓝军审查" },
@@ -44,9 +47,17 @@ const SPEED_OPTIONS = [
   { label: "极速 (0ms)", intervalMs: 0 },
 ];
 
+const CONNECTION_BADGE: Record<ConnectionState, { label: string; color: string; bg: string }> = {
+  idle: { label: "IDLE", color: "var(--text-muted)", bg: "var(--bg-subtle)" },
+  connecting: { label: "CONNECTING", color: "var(--accent-text)", bg: "var(--accent-soft)" },
+  streaming: { label: "STREAMING", color: "var(--accent-text)", bg: "var(--accent-soft)" },
+  completed: { label: "COMPLETED", color: "var(--positive)", bg: "var(--positive-soft)" },
+  error: { label: "ERROR", color: "var(--negative)", bg: "var(--negative-soft)" },
+};
+
 function normalizeStage(stage: string): string {
   const s = stage.toLowerCase();
-  if (s.includes("start")) return "start";
+  if (s.includes("start") || s.includes("fallback")) return "start";
   if (s.includes("hypo") || s.includes("critic") || s.includes("research")) return "hypothesis";
   if (s.includes("sandbox") || s.includes("code")) return "sandbox";
   if (s.includes("diag") || s.includes("gate")) return "diagnosing";
@@ -68,15 +79,15 @@ export function LiveDemoView({
 
   const [taskInfo, setTaskInfo] = useState<DemoRunResponse | null>(null);
   const [events, setEvents] = useState<EventRecord[]>([]);
-  const [streamState, setStreamState] = useState<"idle" | "streaming" | "paused" | "done" | "error">(
-    "idle",
-  );
+  const [bufferedEvents, setBufferedEvents] = useState<EventRecord[]>([]);
+  const [connectionState, setConnectionState] = useState<ConnectionState>("idle");
+  const [isPaused, setIsPaused] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [expandedEventId, setExpandedEventId] = useState<string | null>(null);
 
   const sourceRef = useRef<EventSource | null>(null);
   const pausedRef = useRef<boolean>(false);
-  const bufferRef = useRef<EventRecord[]>([]);
+  const terminalOutcomeRef = useRef<"completed" | "failed" | null>(null);
 
   useEffect(() => {
     if (selectedExpId && !sourceExpId) {
@@ -97,19 +108,25 @@ export function LiveDemoView({
 
   const pushOrBuffer = (record: EventRecord) => {
     if (pausedRef.current) {
-      bufferRef.current.push(record);
+      setBufferedEvents((prev) =>
+        prev.some((e) => e.event_id === record.event_id) ? prev : [...prev, record],
+      );
       return;
     }
-    setEvents((prev) => (prev.some((e) => e.event_id === record.event_id) ? prev : [...prev, record]));
+    setEvents((prev) =>
+      prev.some((e) => e.event_id === record.event_id) ? prev : [...prev, record],
+    );
   };
 
   const handleStart = async () => {
     closeStream();
     pausedRef.current = false;
-    bufferRef.current = [];
+    terminalOutcomeRef.current = null;
+    setIsPaused(false);
     setEvents([]);
+    setBufferedEvents([]);
     setError(null);
-    setStreamState("streaming");
+    setConnectionState("connecting");
 
     try {
       const response = await startDemoRun({
@@ -125,15 +142,40 @@ export function LiveDemoView({
       const es = new EventSource(url);
       sourceRef.current = es;
 
+      es.onopen = () => {
+        if (terminalOutcomeRef.current === null) {
+          setConnectionState("streaming");
+        }
+      };
+
       const handleEventMessage = (ev: MessageEvent<string>) => {
         try {
           const parsed = JSON.parse(ev.data) as EventRecord;
           pushOrBuffer(parsed);
+
           if (parsed.event_type === "run_status") {
             const runPayload = parsed.payload as RunPayload;
-            if (runPayload.status === "completed" || runPayload.status === "failed") {
+            if (parsed.stage === "fallback") {
+              setTaskInfo((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      mode: "replay",
+                      fallback_reason: parsed.message || prev.fallback_reason,
+                    }
+                  : prev,
+              );
+              return;
+            }
+            if (runPayload.status === "completed") {
+              terminalOutcomeRef.current = "completed";
               closeStream();
-              setStreamState("done");
+              setConnectionState("completed");
+            } else if (runPayload.status === "failed") {
+              terminalOutcomeRef.current = "failed";
+              closeStream();
+              setConnectionState("error");
+              setError(parsed.message || "实时进化任务执行失败。");
             }
           }
         } catch {
@@ -148,40 +190,52 @@ export function LiveDemoView({
 
       es.onerror = () => {
         closeStream();
-        setStreamState((prev) => (prev === "done" ? "done" : "done"));
+        if (terminalOutcomeRef.current === "completed") {
+          setConnectionState("completed");
+          return;
+        }
+        if (terminalOutcomeRef.current === "failed") {
+          setConnectionState("error");
+          return;
+        }
+        setConnectionState("error");
+        setError("SSE 连接意外中断（未收到任务终态），请检查后端服务状态或切换离线事件回放。");
       };
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "启动 SSE 演示失败");
-      setStreamState("error");
+      setConnectionState("error");
     }
   };
 
-  const handleTogglePause = () => {
-    if (streamState === "streaming") {
-      pausedRef.current = true;
-      setStreamState("paused");
-    } else if (streamState === "paused") {
-      pausedRef.current = false;
-      if (bufferRef.current.length > 0) {
-        const flushed = bufferRef.current;
-        bufferRef.current = [];
+  const handlePause = () => {
+    pausedRef.current = true;
+    setIsPaused(true);
+  };
+
+  const handleResume = () => {
+    pausedRef.current = false;
+    setIsPaused(false);
+    setBufferedEvents((pending) => {
+      if (pending.length > 0) {
         setEvents((prev) => {
           const existing = new Set(prev.map((e) => e.event_id));
-          return [...prev, ...flushed.filter((e) => !existing.has(e.event_id))];
+          return [...prev, ...pending.filter((e) => !existing.has(e.event_id))];
         });
       }
-      setStreamState(sourceRef.current ? "streaming" : "done");
-    }
+      return [];
+    });
   };
 
   const handleReset = () => {
     closeStream();
     pausedRef.current = false;
-    bufferRef.current = [];
+    terminalOutcomeRef.current = null;
+    setIsPaused(false);
     setEvents([]);
+    setBufferedEvents([]);
     setTaskInfo(null);
     setError(null);
-    setStreamState("idle");
+    setConnectionState("idle");
   };
 
   const progress = useMemo(() => {
@@ -240,14 +294,22 @@ export function LiveDemoView({
     return Array.from(map.values());
   }, [events]);
 
+  const badge = CONNECTION_BADGE[connectionState];
+  const canPause =
+    (connectionState === "connecting" || connectionState === "streaming") && !isPaused;
+  const canResume = isPaused || bufferedEvents.length > 0;
+
   return (
     <div className="space-y-5">
       {/* Control Panel */}
       <section className="card-panel p-5">
         <div className="grid grid-cols-1 gap-3 md:grid-cols-12">
           <div className="md:col-span-4">
-            <label className="mb-1 block text-xs font-medium" style={{ color: "var(--text-muted)" }}>
-              探索主题关键词（Live 模式传给 Researcher）
+            <label
+              className="mb-1 block text-xs font-medium"
+              style={{ color: "var(--text-muted)" }}
+            >
+              探索主题关键词（传入单种子 Researcher）
             </label>
             <input
               type="text"
@@ -264,7 +326,10 @@ export function LiveDemoView({
           </div>
 
           <div className="md:col-span-2">
-            <label className="mb-1 block text-xs font-medium" style={{ color: "var(--text-muted)" }}>
+            <label
+              className="mb-1 block text-xs font-medium"
+              style={{ color: "var(--text-muted)" }}
+            >
               运行模式
             </label>
             <select
@@ -277,14 +342,17 @@ export function LiveDemoView({
                 color: "var(--text-primary)",
               }}
             >
-              <option value="auto">自动（实时 / 离线降级）</option>
+              <option value="auto">自动（实时 / 超时降级回放）</option>
               <option value="replay">离线事件回放 (SSE)</option>
               <option value="live">仅实时 LLM 流</option>
             </select>
           </div>
 
           <div className="md:col-span-2">
-            <label className="mb-1 block text-xs font-medium" style={{ color: "var(--text-muted)" }}>
+            <label
+              className="mb-1 block text-xs font-medium"
+              style={{ color: "var(--text-muted)" }}
+            >
               回放源实验
             </label>
             <select
@@ -307,7 +375,10 @@ export function LiveDemoView({
           </div>
 
           <div className="md:col-span-2">
-            <label className="mb-1 block text-xs font-medium" style={{ color: "var(--text-muted)" }}>
+            <label
+              className="mb-1 block text-xs font-medium"
+              style={{ color: "var(--text-muted)" }}
+            >
               回放节奏
             </label>
             <select
@@ -329,8 +400,11 @@ export function LiveDemoView({
           </div>
 
           <div className="md:col-span-2">
-            <label className="mb-1 block text-xs font-medium" style={{ color: "var(--text-muted)" }}>
-              最大轮数 (Live)
+            <label
+              className="mb-1 block text-xs font-medium"
+              style={{ color: "var(--text-muted)" }}
+            >
+              单种子最大轮数
             </label>
             <input
               type="number"
@@ -349,7 +423,7 @@ export function LiveDemoView({
         </div>
 
         <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={handleStart}
@@ -357,13 +431,13 @@ export function LiveDemoView({
               style={{ background: "var(--accent)" }}
             >
               <Play className="h-3.5 w-3.5" />
-              {streamState === "idle" ? "启动 SSE 进化演示" : "重新启动"}
+              {connectionState === "idle" ? "启动 SSE 进化演示" : "重新启动"}
             </button>
 
-            {(streamState === "streaming" || streamState === "paused") && (
+            {canPause && (
               <button
                 type="button"
-                onClick={handleTogglePause}
+                onClick={handlePause}
                 className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-medium"
                 style={{
                   background: "var(--bg-elevated)",
@@ -371,14 +445,25 @@ export function LiveDemoView({
                   color: "var(--text-primary)",
                 }}
               >
-                {streamState === "streaming" ? (
-                  <>
-                    <Pause className="h-3.5 w-3.5" /> 暂停画面
-                  </>
-                ) : (
-                  <>
-                    <Play className="h-3.5 w-3.5" /> 继续画面
-                  </>
+                <Pause className="h-3.5 w-3.5" /> 暂停画面
+              </button>
+            )}
+
+            {canResume && (
+              <button
+                type="button"
+                onClick={handleResume}
+                className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold"
+                style={{
+                  background: "var(--warning-soft)",
+                  borderColor: "var(--warning)",
+                  color: "var(--warning)",
+                }}
+              >
+                <Play className="h-3.5 w-3.5" />
+                继续播放
+                {bufferedEvents.length > 0 && (
+                  <span className="font-mono">（+{bufferedEvents.length} 缓冲帧）</span>
                 )}
               </button>
             )}
@@ -399,7 +484,7 @@ export function LiveDemoView({
           </div>
 
           {taskInfo && (
-            <div className="flex items-center gap-2 font-mono text-xs">
+            <div className="flex flex-wrap items-center gap-2 font-mono text-xs">
               <span style={{ color: "var(--text-muted)" }}>task_id: {taskInfo.task_id}</span>
               <span
                 className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-sans text-[11px] font-semibold"
@@ -415,7 +500,7 @@ export function LiveDemoView({
                   </>
                 ) : (
                   <>
-                    <WifiOff className="h-3 w-3" /> 离线事件回放 ({taskInfo.source_exp_id})
+                    <WifiOff className="h-3 w-3" /> 离线事件回放 ({taskInfo.source_exp_id ?? "replay"})
                   </>
                 )}
               </span>
@@ -434,22 +519,24 @@ export function LiveDemoView({
           >
             <AlertCircle className="h-4 w-4 shrink-0" />
             <span>
-              已自动降级为离线回放模式（源实验 <code className="font-mono">{taskInfo.source_exp_id}</code>
-              ）：{taskInfo.fallback_reason}
+              已降级为离线回放模式
+              {taskInfo.source_exp_id ? `（源实验 ${taskInfo.source_exp_id}）` : ""}：
+              {taskInfo.fallback_reason}
             </span>
           </div>
         )}
 
         {error && (
           <div
-            className="mt-3 rounded-lg border px-3 py-2 text-xs"
+            className="mt-3 flex items-center gap-2 rounded-lg border px-3 py-2 text-xs"
             style={{
               background: "var(--negative-soft)",
               borderColor: "var(--negative)",
               color: "var(--negative)",
             }}
           >
-            {error}
+            <XCircle className="h-4 w-4 shrink-0" />
+            <span>{error}</span>
           </div>
         )}
       </section>
@@ -465,7 +552,10 @@ export function LiveDemoView({
                 预算消耗：{progress.evaluated} / {progress.budget}
               </span>
             </div>
-            <div className="h-2 overflow-hidden rounded-full" style={{ background: "var(--bg-subtle)" }}>
+            <div
+              className="h-2 overflow-hidden rounded-full"
+              style={{ background: "var(--bg-subtle)" }}
+            >
               <div
                 className="h-full rounded-full transition-all duration-300"
                 style={{
@@ -523,7 +613,10 @@ export function LiveDemoView({
           </div>
 
           <div className="border-t pt-4" style={{ borderColor: "var(--border-subtle)" }}>
-            <h3 className="mb-2.5 text-xs font-semibold" style={{ color: "var(--text-secondary)" }}>
+            <h3
+              className="mb-2.5 text-xs font-semibold"
+              style={{ color: "var(--text-secondary)" }}
+            >
               实时演进节点卡片（点击查看详情）
             </h3>
             {liveNodes.length === 0 ? (
@@ -547,7 +640,10 @@ export function LiveDemoView({
                       <span className="font-mono font-bold">{item.nodeId}</span>
                       <NodeStatusBadge status={item.status} compact />
                     </div>
-                    <div className="mt-1 flex items-center justify-between text-[11px]" style={{ color: "var(--text-muted)" }}>
+                    <div
+                      className="mt-1 flex items-center justify-between text-[11px]"
+                      style={{ color: "var(--text-muted)" }}
+                    >
                       <span>seed: {item.seedId ?? "—"}</span>
                       {item.gatePassed !== null && (
                         <span
@@ -574,31 +670,57 @@ export function LiveDemoView({
         </section>
 
         {/* Right: Structured SSE Event Stream Timeline */}
-        <section className="card-panel flex flex-col overflow-hidden lg:col-span-7" style={{ maxHeight: "680px" }}>
+        <section
+          className="card-panel flex flex-col overflow-hidden lg:col-span-7"
+          style={{ maxHeight: "680px" }}
+        >
           <div
-            className="flex items-center justify-between border-b px-4 py-3"
+            className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-3"
             style={{ borderColor: "var(--border-subtle)" }}
           >
             <div className="flex items-center gap-2">
               <Terminal className="h-4 w-4" style={{ color: "var(--accent)" }} />
               <h2 className="text-sm font-semibold">SSE 事件流时间线（EventRecord）</h2>
             </div>
-            <span className="font-mono text-xs" style={{ color: "var(--text-muted)" }}>
-              已接收 {events.length} 帧 · 状态 {streamState.toUpperCase()}
-            </span>
+            <div className="flex flex-wrap items-center gap-2 font-mono text-xs">
+              <span style={{ color: "var(--text-muted)" }}>
+                已展示 {events.length} 帧
+                {bufferedEvents.length > 0 ? ` · 缓冲 ${bufferedEvents.length} 帧` : ""}
+              </span>
+              {isPaused && (
+                <span
+                  className="rounded-full px-2 py-0.5 text-[10px] font-semibold"
+                  style={{ background: "var(--warning-soft)", color: "var(--warning)" }}
+                >
+                  PAUSED
+                </span>
+              )}
+              <span
+                className="rounded-full px-2 py-0.5 text-[10px] font-semibold"
+                style={{ background: badge.bg, color: badge.color }}
+              >
+                {badge.label}
+              </span>
+            </div>
           </div>
 
           <div className="flex-1 space-y-2.5 overflow-y-auto p-4 text-xs">
             {events.length === 0 ? (
               <div className="py-16 text-center" style={{ color: "var(--text-muted)" }}>
-                等待 SSE 事件帧接入…
+                {bufferedEvents.length > 0
+                  ? `画面已暂停，当前缓冲 ${bufferedEvents.length} 帧事件；点击“继续播放”展示。`
+                  : "等待 SSE 事件帧接入…"}
               </div>
             ) : (
               events.map((ev) => {
                 const expanded = expandedEventId === ev.event_id;
                 const accentColor =
                   ev.event_type === "run_status"
-                    ? "var(--accent-text)"
+                    ? (ev.payload as RunPayload).status === "failed"
+                      ? "var(--negative)"
+                      : ev.stage === "fallback"
+                        ? "var(--warning)"
+                        : "var(--accent-text)"
                     : ev.event_type === "gate_evaluated"
                       ? (ev.payload as GatePayload).gate.passed
                         ? "var(--positive)"
@@ -623,13 +745,19 @@ export function LiveDemoView({
                           {ev.event_type}
                         </span>
                         <span className="font-mono font-semibold">{ev.event_id}</span>
-                        <span className="font-mono text-[11px]" style={{ color: "var(--text-muted)" }}>
+                        <span
+                          className="font-mono text-[11px]"
+                          style={{ color: "var(--text-muted)" }}
+                        >
                           stage={ev.stage}
                         </span>
                         {ev.node_id && (
                           <span
                             className="rounded px-1.5 py-0.5 font-mono text-[10px]"
-                            style={{ background: "var(--accent-soft)", color: "var(--accent-text)" }}
+                            style={{
+                              background: "var(--accent-soft)",
+                              color: "var(--accent-text)",
+                            }}
                           >
                             node:{ev.node_id}
                           </span>
@@ -637,7 +765,10 @@ export function LiveDemoView({
                       </div>
 
                       <div className="flex items-center gap-2">
-                        <span className="font-mono text-[10px]" style={{ color: "var(--text-muted)" }}>
+                        <span
+                          className="font-mono text-[10px]"
+                          style={{ color: "var(--text-muted)" }}
+                        >
                           {ev.timestamp}
                         </span>
                         <button

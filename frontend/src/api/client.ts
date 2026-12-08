@@ -9,6 +9,7 @@ import type {
   ExperienceEntry,
   ExperimentOverviewResponse,
   HealthResponse,
+  RagChunkResponse,
   RunManifest,
   UsageSummary,
 } from "../types/api";
@@ -85,6 +86,14 @@ export function getBacktests(expId: string): Promise<BacktestSummary[]> {
 
 export function getRagCoverage(expId: string): Promise<ChapterCoverage> {
   return requestJson<ChapterCoverage>(`/api/rag/coverage/${encodeURIComponent(expId)}`);
+}
+
+export function getRagChunk(chunkId: string): Promise<RagChunkResponse> {
+  return requestJson<RagChunkResponse>(`/api/rag/chunks/${encodeURIComponent(chunkId)}`);
+}
+
+export function getDemoTask(taskId: string): Promise<DemoRunResponse> {
+  return requestJson<DemoRunResponse>(`/api/demo/tasks/${encodeURIComponent(taskId)}`);
 }
 
 export function getUsage(expId: string): Promise<UsageSummary> {
