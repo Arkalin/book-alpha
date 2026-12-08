@@ -9,12 +9,14 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+import dotenv
+
 from bookalpha.analysis.matrix import run_matrix
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--budget", type=int, default=50)
+    parser.add_argument("--budget", type=int, help="Override the common YAML budget")
     parser.add_argument("--configs-dir", type=Path, default=Path("configs/ablations"))
     parser.add_argument("--runs-dir", type=Path, default=Path("runs"))
     mode = parser.add_mutually_exclusive_group()
@@ -30,6 +32,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
+        dotenv.load_dotenv(override=False)
         run_matrix(args.configs_dir, args.runs_dir, args.budget, args.resume, args.evaluate_frozen)
         if args.evaluate_frozen:
             script = Path(__file__).with_name("evaluate_test.py")

@@ -1,3 +1,6 @@
+import os
+import runpy
+import shutil
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -43,6 +46,21 @@ def test_mixed_resume_and_frozen_handoff(tmp_path, monkeypatch):
     assert calls == [("no_rag", True, 3), ("no_evolution", False, 3), ("no_diagnosis", False, 3)]
     runner = Mock(return_value=Mock(returncode=7))
     monkeypatch.setattr("scripts.run_ablations.subprocess.run", runner)
+    snapshots = sorted(tmp_path.glob("*/config_snapshot.yaml"))
+    assert len(snapshots) == 4
+    for snap in snapshots[:-1]:
+        snap.write_text(snap.read_text().replace("config_frozen: false", "config_frozen: true"))
+    assert main([*args, "--evaluate-frozen"]) == 1
+    assert not (tmp_path / ".m6-frozen-evaluation").exists()
+    runner.assert_not_called()
+    last = snapshots[-1]
+    frozen = last.read_text().replace("config_frozen: false", "config_frozen: true")
+    last.write_text(frozen.replace("random_seed: 42", "random_seed: 43"))
+    assert main([*args, "--evaluate-frozen"]) == 1
+    assert not (tmp_path / ".m6-frozen-evaluation").exists()
+    runner.assert_not_called()
+    last.write_text(frozen)
+    assert main([*args, "--resume"]) == 1
     assert main([*args, "--evaluate-frozen"]) == 7
     assert runner.call_args.args[0][-4:] == [str(tmp_path), "--universes", "csi300", "csi500"]
     assert main([*args, "--evaluate-frozen"]) == 1
@@ -65,3 +83,44 @@ def test_preflight_before_first_dispatch(tmp_path, monkeypatch):
 def test_invalid_budget(tmp_path):
     assert main(["--runs-dir", str(tmp_path), "--budget", "0"]) == 1
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(("cli", "expected"), [([], 3), (["--budget", "7"], 7)])
+def test_batch_budget_from_config_and_env_at_dispatch(tmp_path, monkeypatch, cli, expected):
+    configs = tmp_path / "configs"
+    shutil.copytree("configs", configs)
+    evolution = configs / "evolution.yaml"
+    evolution.write_text(evolution.read_text().replace("budget: 50", "budget: 3"))
+    # Use a real entry point next to a temporary project .env, as in a checkout.
+    script = tmp_path / "scripts/run_ablations.py"
+    script.parent.mkdir()
+    shutil.copy("scripts/run_ablations.py", script)
+    (tmp_path / ".env").write_text("M6_TEST_FROM_FILE=loaded\nM6_TEST_EXISTING=file\n")
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    monkeypatch.delenv("M6_TEST_FROM_FILE", raising=False)
+    monkeypatch.setenv("M6_TEST_EXISTING", "process")
+    seen = []
+
+    def producer(cfg, *, exp_id, resume):
+        seen.append(
+            (cfg.evolution.budget, os.getenv("M6_TEST_FROM_FILE"), os.getenv("M6_TEST_EXISTING"))
+        )
+        return persist(cfg, exp_id)
+
+    monkeypatch.setattr(matrix, "run_evolution_loop", producer)
+    entry = runpy.run_path(str(script))["main"]
+    args = ["--configs-dir", str(configs / "ablations"), "--runs-dir", str(tmp_path / "runs")]
+    assert entry(args + cli) == 0
+    assert seen == [(expected, "loaded", "process")] * 4
+
+
+@pytest.mark.parametrize("yaml_budget", [0, 4])
+def test_invalid_or_unequal_yaml_budgets_prevent_dispatch(tmp_path, monkeypatch, yaml_budget):
+    configs = tmp_path / "configs"
+    shutil.copytree("configs", configs)
+    full = configs / "ablations/full.yaml"
+    full.write_text(full.read_text().replace("evolution:", f"evolution:\n  budget: {yaml_budget}"))
+    producer = Mock()
+    monkeypatch.setattr(matrix, "run_evolution_loop", producer)
+    assert main(["--configs-dir", str(full.parent), "--runs-dir", str(tmp_path / "runs")]) == 1
+    producer.assert_not_called()

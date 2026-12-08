@@ -17,23 +17,22 @@ GROUPS = {
 }
 
 
-def load_matrix(configs: Path, runs: Path, budget: int) -> dict[str, ExperimentConfig]:
-    if budget <= 0:
-        raise ValueError("Budget must be positive")
+def load_matrix(configs: Path, runs: Path, budget: int | None) -> dict[str, ExperimentConfig]:
+    overrides: dict[str, str | int] = {"base.paths.runs_dir": str(runs.resolve())}
+    if budget is not None:
+        overrides["evolution.budget"] = budget
     matrix = {}
     for group, expected in GROUPS.items():
-        cfg = load_experiment_config(
-            configs / f"{group}.yaml",
-            {
-                "base.paths.runs_dir": str(runs.resolve()),
-                "evolution.budget": budget,
-            },
-        )
+        cfg = load_experiment_config(configs / f"{group}.yaml", overrides)
         e = cfg.evolution
+        if e.budget <= 0:
+            raise ValueError(f"{group}: resolved budget must be positive")
         flags = (e.use_idea_rag, e.use_remediation_rag, e.use_6d_diagnosis, e.max_iter_per_seed)
         if flags != expected or e.ablation_name != group or cfg.base.universe.primary != "csi300":
             raise ValueError(f"{group}: configuration conflicts with the CSI300 ablation matrix")
         matrix[group] = cfg
+    if len({cfg.evolution.budget for cfg in matrix.values()}) != 1:
+        raise ValueError("All groups must have the same resolved budget")
     varied = {
         "ablation_name",
         "use_idea_rag",
@@ -47,14 +46,19 @@ def load_matrix(configs: Path, runs: Path, budget: int) -> dict[str, ExperimentC
     return matrix
 
 
-def checkpoint(path: Path, cfg: ExperimentConfig) -> RunManifest:
+def checkpoint(path: Path, cfg: ExperimentConfig, *, frozen: bool = False) -> RunManifest:
     manifest = RunManifest.model_validate_json((path / "manifest.json").read_bytes())
+    snapshot = load_experiment_config(path / "config_snapshot.yaml")
+    if frozen:
+        if not snapshot.config_frozen:
+            raise ValueError(f"{path}: final evaluation requires config_frozen=true")
+        cfg = cfg.model_copy(update={"config_frozen": True})
     if (
         manifest.exp_id != path.name
         or manifest.ablation_name != cfg.evolution.ablation_name
         or manifest.is_mock
         or manifest.budget != cfg.evolution.budget
-        or load_experiment_config(path / "config_snapshot.yaml") != cfg
+        or snapshot != cfg
     ):
         raise ValueError(f"{path}: incompatible checkpoint or config snapshot")
     if manifest.status == "completed" and manifest.evaluated != manifest.budget:
@@ -62,14 +66,14 @@ def checkpoint(path: Path, cfg: ExperimentConfig) -> RunManifest:
     return manifest
 
 
-def run_matrix(configs: Path, runs: Path, budget: int, resume: bool, frozen: bool) -> None:
+def run_matrix(configs: Path, runs: Path, budget: int | None, resume: bool, frozen: bool) -> None:
     matrix = load_matrix(configs, runs, budget)
     states = {}
     for group, cfg in matrix.items():
         path = runs / group
         if path.exists() and not (resume or frozen):
             raise ValueError(f"{path} exists; select --resume or a fresh runs directory")
-        states[group] = checkpoint(path, cfg).status if path.exists() else None
+        states[group] = checkpoint(path, cfg, frozen=frozen).status if path.exists() else None
 
     if frozen:
         if any(status != "completed" for status in states.values()):
