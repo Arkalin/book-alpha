@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Iterator, Sequence
 from time import monotonic
 from typing import Any
@@ -23,7 +24,55 @@ _TOOL_ENVELOPE = {
     "required": list(_TOOL_FIELDS),
     "additionalProperties": False,
 }
-_TEXT_ITEMS = ("userMessage", "agentMessage", "reasoning")
+# Codex 0.174.0: these carry proposed plan text or a compaction marker only.
+_PASSIVE_ITEMS = ("userMessage", "agentMessage", "reasoning", "plan", "contextCompaction")
+_KNOWN_ITEMS = _PASSIVE_ITEMS + (
+    "hookPrompt",
+    "functionCallOutput",
+    "commandExecution",
+    "fileChange",
+    "mcpToolCall",
+    "dynamicToolCall",
+    "collabAgentToolCall",
+    "subAgentActivity",
+    "webSearch",
+    "imageView",
+    "sleep",
+    "imageGeneration",
+    "enteredReviewMode",
+    "exitedReviewMode",
+)
+_TEXT_ONLY = (
+    "\n\nThis is a text-only reply mode. Do not run commands, read or write files, "
+    "browse, call any built-in or external tools, or ask questions. Reply directly "
+    "in the requested text or JSON format using only the supplied input."
+)
+_TEXT_ONLY_CORRECTION = (
+    "\n\nCorrection: do not issue any tool calls or questions. Make reasonable "
+    "assumptions from the given input and return only the requested text or JSON."
+)
+_MAX_PROTOCOL_RETRIES = 2
+_LOG = logging.getLogger(__name__)
+
+
+class CodexDisallowedActionError(CodexError):
+    """A rejected thread item, with only known protocol metadata in the error."""
+
+    def __init__(self, item_type: object, has_questions: bool) -> None:
+        safe_type = (
+            item_type if isinstance(item_type, str) and item_type in _KNOWN_ITEMS else "unknown"
+        )
+        super().__init__(
+            "The Codex turn requested an action that BookAlpha does not allow "
+            f"(item_type={safe_type}, has_questions={has_questions})."
+        )
+
+
+class _CodexQuestionError(CodexDisallowedActionError):
+    """A question carried in a text message rather than an executable request."""
+
+    def __init__(self) -> None:
+        super().__init__("agentMessage", True)
 
 
 def _dict(value: Any) -> dict[str, Any]:
@@ -92,30 +141,54 @@ def _check_turn_error(error: Any) -> None:
 
 
 def _answer(
-    events: Iterator[dict[str, Any]], thread_id: str, turn_id: str
+    events: Iterator[dict[str, Any]], thread_id: str, initial_turn: dict[str, Any]
 ) -> tuple[str, dict[str, int]]:
+    turn_id = initial_turn.get("id")
+    if not isinstance(turn_id, str) or not turn_id:
+        raise CodexError("The Codex client returned an invalid model turn.")
     final = fallback = ""
     usage: dict[str, int] = {}
+    saw_question = False
+
+    def check_item(item: dict[str, Any]) -> bool:
+        nonlocal saw_question
+        try:
+            _check_text_item(item)
+        except _CodexQuestionError:
+            # Never answer a question or use this text. Wait for completion so an
+            # action, turn failure, or timeout cannot be masked by a text retry.
+            saw_question = True
+            return False
+        return True
+
+    def check_items(turn: dict[str, Any]) -> None:
+        _check_turn_error(turn.get("error"))
+        items = turn.get("items", [])
+        if not isinstance(items, list):
+            raise CodexError("The Codex client returned invalid turn items.")
+        for item in items:
+            check_item(_dict(item))
+
+    check_items(initial_turn)
     for event in events:
         params = _dict(event.get("params"))
         if params.get("threadId") != thread_id:
             continue
         kind = event.get("method")
-        if kind == "turn/completed":
+        if kind in ("turn/started", "turn/completed"):
             turn = _dict(params.get("turn"))
             if turn.get("id") != turn_id:
                 continue
+            check_items(turn)
+            if kind == "turn/started":
+                continue
             status = turn.get("status")
             if status != "completed":
-                _check_turn_error(turn.get("error"))
                 if status == "interrupted":
                     raise CodexError("The Codex model turn was interrupted.")
                 raise CodexError("The Codex model turn failed.")
-            items = turn.get("items", [])
-            if not isinstance(items, list):
-                raise CodexError("The Codex client returned invalid turn items.")
-            for item in items:
-                _check_text_item(_dict(item))
+            if saw_question:
+                raise _CodexQuestionError()
             if not (final or fallback).strip():
                 raise CodexError("Codex returned no final text answer.")
             return final or fallback, usage
@@ -123,7 +196,8 @@ def _answer(
             continue
         if kind in ("item/started", "item/completed"):
             item = _dict(params.get("item"))
-            _check_text_item(item)
+            if not check_item(item):
+                continue
             text = item.get("text")
             if kind == "item/completed" and item.get("type") == "agentMessage":
                 if not isinstance(text, str):
@@ -140,12 +214,26 @@ def _answer(
                     usage[name] = amount
         elif kind == "error" and params.get("willRetry") is False:
             _check_turn_error(params.get("error"))
+        elif kind == "model/rerouted":
+            raise CodexError("Codex did not use the requested model.")
     raise CodexError("The Codex model turn ended without completion.")
 
 
 def _check_text_item(item: dict[str, Any]) -> None:
-    if item.get("type") not in _TEXT_ITEMS or item.get("questions"):
-        raise CodexError("The Codex turn requested an action that BookAlpha does not allow.")
+    item_type = item.get("type")
+    questions = item.get("questions")
+    if item_type not in _PASSIVE_ITEMS or questions:
+        # A question attached to an agent message is data. A real tool or RPC
+        # request is not: an item notification cannot establish non-execution.
+        if (
+            item_type == "agentMessage"
+            and isinstance(item.get("text"), str)
+            and isinstance(questions, list)
+            and questions
+            and all(isinstance(_dict(question).get("title"), str) for question in questions)
+        ):
+            raise _CodexQuestionError()
+        raise CodexDisallowedActionError(item_type, bool(questions))
 
 
 def _require_effort(
@@ -193,10 +281,7 @@ def _turn(
     if reasoning_effort is not None:
         params["effort"] = reasoning_effort
     result = server.request("turn/start", params, deadline, notifications=pending)
-    turn_id = _dict(result.get("turn")).get("id")
-    if not isinstance(turn_id, str) or not turn_id:
-        raise CodexError("The Codex client returned an invalid model turn.")
-    return _answer(_events(server, pending, deadline), thread_id, turn_id)
+    return _answer(_events(server, pending, deadline), thread_id, _dict(result.get("turn")))
 
 
 def _message(text: str, tools: Sequence[dict[str, Any]], tool_id: str) -> dict[str, Any]:
@@ -267,24 +352,34 @@ class CodexCompletion:
                 )
             prompt = json.dumps(history, ensure_ascii=False)
 
+        system += _TEXT_ONLY
         deadline = monotonic() + self.timeout_seconds
         turn_requested = False
         try:
-            with open_app_server(deadline) as server:
-                server.require_chatgpt(deadline)
-                server.require_tools_disabled(deadline)
-                if self.reasoning_effort is not None:
-                    _require_effort(server, self.model, self.reasoning_effort, deadline)
-                thread_id = _thread(server, self.model, system, deadline)
-                turn_requested = True
-                text, usage = _turn(
-                    server,
-                    thread_id,
-                    prompt,
-                    bool(tools),
-                    deadline,
-                    reasoning_effort=self.reasoning_effort,
-                )
+            for attempt in range(_MAX_PROTOCOL_RETRIES + 1):
+                try:
+                    # A retry never reuses a thread, worker process, or scratch directory.
+                    with open_app_server(deadline) as server:
+                        server.require_chatgpt(deadline)
+                        server.require_tools_disabled(deadline)
+                        if self.reasoning_effort is not None:
+                            _require_effort(server, self.model, self.reasoning_effort, deadline)
+                        instructions = system + (_TEXT_ONLY_CORRECTION if attempt else "")
+                        thread_id = _thread(server, self.model, instructions, deadline)
+                        turn_requested = True
+                        text, usage = _turn(
+                            server,
+                            thread_id,
+                            prompt,
+                            bool(tools),
+                            deadline,
+                            reasoning_effort=self.reasoning_effort,
+                        )
+                    break
+                except _CodexQuestionError as error:
+                    if attempt == _MAX_PROTOCOL_RETRIES:
+                        raise
+                    _LOG.warning("Retrying an isolated Codex text turn: %s", error)
         except CodexTimeout as error:
             if not turn_requested:
                 # Safe for the shared retry loop: no model turn was sent.

@@ -19,18 +19,17 @@ def model_turn(req, profile, options, thread):
     index_file = profile / "turn-index"
     index = int(index_file.read_text()) if index_file.exists() else 0
     index_file.write_text(str(index + 1))
-    turn = {"id": f"local-turn-{index}", "status": "inProgress"}
+    turn = {"id": f"local-turn-{index}", "status": "inProgress", "items": []}
     event_params = {"threadId": thread, "turnId": turn["id"]}
     outcome = options["turns"][index]
     if "effort" in outcome:
         assert params["effort"] == outcome["effort"]
-    emit(id=req["id"], result={"turn": turn})
+    emit(id=req["id"], result={"turn": {**turn, "items": outcome.get("start_items", [])}})
     if outcome.get("approval"):
         emit(id=900, method="item/commandExecution/requestApproval", params=event_params)
         return
-    if outcome.get("tool_event"):
-        emit(method="item/started", params={**event_params, "item": {"type": "webSearch"}})
-        return
+    for event in outcome.get("events", []):
+        emit(method=event["method"], params={**event_params, **event.get("params", {})})
     if outcome.get("malformed"):
         print("raw-output-must-not-be-reported", flush=True)
         return
@@ -39,14 +38,19 @@ def model_turn(req, profile, options, thread):
     if error := outcome.get("error"):
         turn.update(status="failed", error={"codexErrorInfo": error, "message": "private"})
     else:
-        turn["status"] = "completed"
-        emit(
-            method="item/completed",
-            params={
-                **event_params,
-                "item": {"type": "agentMessage", "phase": "final_answer", "text": outcome["text"]},
-            },
-        )
+        turn.update(status="completed", items=outcome.get("completed_items", []))
+        if "text" in outcome:
+            emit(
+                method="item/completed",
+                params={
+                    **event_params,
+                    "item": {
+                        "type": "agentMessage",
+                        "phase": "final_answer",
+                        "text": outcome["text"],
+                    },
+                },
+            )
         emit(
             method="thread/tokenUsage/updated",
             params={
@@ -70,7 +74,8 @@ def main():
     settings = profile.parent / "fixture.json"
     options = json.loads(settings.read_text()) if settings.exists() else {}
     auth = profile / "fake-session"
-    thread = "local-thread"
+    thread_index = profile / "thread-index"
+    thread = ""
     (profile / "test.json").write_text(
         json.dumps({"cwd": str(Path.cwd()), "env": dict(os.environ), "pid": os.getpid()})
     )
@@ -158,6 +163,10 @@ def main():
             assert params["sandbox"] == "read-only" and params["modelProvider"] == "openai"
             assert params["cwd"] == str(Path.cwd())
             assert "effort" not in params
+            assert "text-only reply mode" in params["baseInstructions"]
+            index = int(thread_index.read_text()) if thread_index.exists() else 0
+            thread_index.write_text(str(index + 1))
+            thread = f"local-thread-{index}"
             result = {
                 "thread": {"id": thread, "ephemeral": True},
                 "model": params["model"],
@@ -170,6 +179,8 @@ def main():
             }
             if options.get("unsafe") == "thread":
                 result["sandbox"] = {"type": "dangerFullAccess"}
+            elif options.get("unsafe") == "model":
+                result["model"] = "unexpected-model"
         elif method == "turn/start":
             model_turn(req, profile, options, thread)
             continue

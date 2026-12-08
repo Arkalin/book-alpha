@@ -130,10 +130,27 @@ def test_evolution_cli_routes_auth_without_fallback(
         missing = run("must-not-start")
         assert missing.returncode == 1 and "codex_auth.py login" in missing.stderr
         assert not runs.exists() and not api_calls
+        critic_question = {
+            "method": "item/completed",
+            "params": {
+                "item": {
+                    "id": "critic-question",
+                    "type": "agentMessage",
+                    "text": "private fixture text",
+                    "questions": [{"title": "private fixture question"}],
+                },
+            },
+        }
         (codex_state / "fixture.json").write_text(
             json.dumps(
                 {
-                    "turns": [*({"text": text} for text in _REPLIES), {"error": "unauthorized"}],
+                    "turns": [
+                        {"text": _REPLIES[0]},
+                        {"events": [critic_question]},
+                        {"text": _REPLIES[1]},
+                        {"text": _REPLIES[2]},
+                        {"error": "unauthorized"},
+                    ],
                 }
             )
         )
@@ -156,6 +173,8 @@ def test_evolution_cli_routes_auth_without_fallback(
     snapshot = (run_dir / "config_snapshot.yaml").read_text()
     assert provider in snapshot and "local-legacy-fixture" not in snapshot
     if provider == "codex_oauth":
+        assert "item_type=agentMessage, has_questions=True" in completed.stderr
+        assert "private fixture" not in completed.stderr
         expired = run("expired")
         assert expired.returncode == 1 and "codex_auth.py login" in expired.stderr
         assert load_manifest(runs / "expired").status == "failed"
@@ -164,9 +183,11 @@ def test_evolution_cli_routes_auth_without_fallback(
             json.loads(line)
             for line in (codex_state / "profile" / "rpc.jsonl").read_text().splitlines()
         ]
-        assert [req["params"]["effort"] for req in requests if req["method"] == "turn/start"] == [
-            "xhigh"
-        ] * 4
+        turns = [req["params"] for req in requests if req["method"] == "turn/start"]
+        assert [turn["effort"] for turn in turns] == ["xhigh"] * 5
+        assert turns[1]["input"] == turns[2]["input"]
+        assert turns[1]["threadId"] != turns[2]["threadId"]
+        assert "outputSchema" not in turns[1] and "outputSchema" not in turns[2]
         assert {req["params"]["model"] for req in requests if req["method"] == "thread/start"} == {
             "gpt-6.2-astra"
         }

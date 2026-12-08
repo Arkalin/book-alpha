@@ -11,6 +11,7 @@ from scripts import codex_auth
 
 from bookalpha.config import load_experiment_config
 from bookalpha.utils.codex import CodexAuthorizationError, CodexError, CodexTimeout, open_app_server
+from bookalpha.utils.codex_completion import CodexCompletion, CodexDisallowedActionError
 from bookalpha.utils.llm import ToolSpec, create_llm_client
 
 REPO = Path(__file__).resolve().parents[2]
@@ -51,9 +52,13 @@ def test_transport_stops_on_unusable_stdout(codex_state, mode, error, message):
         os.kill(report["pid"], 0)
 
 
-def _requests(state):
+def _records(state):
     lines = (state / "profile" / "rpc.jsonl").read_text().splitlines()
-    return [json.loads(line)["method"] for line in lines]
+    return [json.loads(line) for line in lines]
+
+
+def _requests(state):
+    return [record["method"] for record in _records(state)]
 
 
 def test_login_status_logout_and_relogin(codex_state, capsys):
@@ -199,6 +204,160 @@ def test_codex_rejects_unsupported_effort_before_starting_a_turn(codex_state):
     assert "thread/start" not in _requests(codex_state)
 
 
+_QUESTION = {
+    "type": "agentMessage",
+    "id": "question-message",
+    "text": "private model text",
+    "questions": [{"title": "private question", "options": ["private option"]}],
+}
+
+
+def _event(item, method="item/started"):
+    return {"method": method, "params": {"item": item}}
+
+
+def _text_completion():
+    return CodexCompletion("gpt-6.2-astra", 5, reasoning_effort="xhigh")(
+        [
+            {"role": "system", "content": "private system"},
+            {"role": "user", "content": "private prompt"},
+        ],
+        tools=(),
+    )
+
+
+@pytest.mark.parametrize(
+    ("wire_type", "safe_type"),
+    [
+        ("commandExecution", "commandExecution"),
+        ("fileChange", "fileChange"),
+        ("webSearch", "webSearch"),
+        ("mcpToolCall", "mcpToolCall"),
+        ("dynamicToolCall", "dynamicToolCall"),
+        ("collabAgentToolCall", "collabAgentToolCall"),
+        ("subAgentActivity", "subAgentActivity"),
+        ("imageView", "imageView"),
+        ("imageGeneration", "imageGeneration"),
+        ("sleep", "sleep"),
+        ("functionCallOutput", "functionCallOutput"),
+        ("hookPrompt", "hookPrompt"),
+        ("enteredReviewMode", "enteredReviewMode"),
+        ("exitedReviewMode", "exitedReviewMode"),
+        ("private text disguised as a type", "unknown"),
+        ({"credential": "private token"}, "unknown"),
+    ],
+)
+def test_codex_rejects_action_items_with_only_schema_metadata(codex_state, wire_type, safe_type):
+    item = {
+        "type": wire_type,
+        "command": "private command",
+        "arguments": {"credential": "private token"},
+        "text": "private model text",
+    }
+    _prepare(codex_state, turns=[{"events": [_event(item)]}])
+    with pytest.raises(CodexDisallowedActionError) as error:
+        _text_completion()
+    assert f"item_type={safe_type}, has_questions=False" in str(error.value)
+    assert "private" not in str(error.value)
+    assert _requests(codex_state).count("turn/start") == 1
+
+
+@pytest.mark.parametrize("where", ["start_items", "completed_items", "item/completed"])
+def test_codex_checks_action_items_outside_start_notifications(codex_state, where):
+    item = {"type": "commandExecution", "status": "completed", "text": "private model text"}
+    if where.startswith("item/"):
+        outcome = {"events": [_event(item, where)]}
+    else:
+        outcome = {where: [item]}
+    _prepare(codex_state, turns=[{**outcome, "text": "not safe to return"}])
+    with pytest.raises(CodexDisallowedActionError, match="item_type=commandExecution") as error:
+        _text_completion()
+    assert "private" not in str(error.value)
+    assert _requests(codex_state).count("turn/start") == 1
+
+
+@pytest.mark.parametrize("with_answer", [True, False])
+def test_codex_does_not_use_passive_items_as_an_answer(codex_state, with_answer):
+    items = [
+        {"type": "contextCompaction", "id": "compaction"},
+        {"type": "plan", "id": "plan", "text": "not an answer"},
+    ]
+    outcome = {
+        "events": [_event(item, "item/completed") for item in items],
+        "completed_items": items,
+    }
+    if with_answer:
+        outcome["text"] = "final answer"
+    _prepare(codex_state, turns=[outcome])
+    if with_answer:
+        assert _text_completion()["choices"][0]["message"]["content"] == "final answer"
+    else:
+        with pytest.raises(CodexError, match="no final text answer"):
+            _text_completion()
+    assert _requests(codex_state).count("turn/start") == 1
+
+
+@pytest.mark.parametrize("recover", [True, False])
+def test_codex_retries_only_in_a_fresh_isolated_thread(codex_state, caplog, recover):
+    rejected = {
+        "events": [_event(_QUESTION, "item/completed")],
+        "text": "private rejected answer",
+        "effort": "xhigh",
+    }
+    accepted = {"text": '{"label": "fixed"}', "effort": "xhigh"}
+    _prepare(codex_state, turns=[rejected, accepted] if recover else [rejected] * 3)
+    metadata = "item_type=agentMessage, has_questions=True"
+    if recover:
+        result = _text_completion()
+        assert json.loads(result["choices"][0]["message"]["content"]) == {"label": "fixed"}
+    else:
+        with pytest.raises(CodexDisallowedActionError) as error:
+            _text_completion()
+        assert metadata in str(error.value) and "private" not in str(error.value)
+    count = 2 if recover else 3
+    records = _records(codex_state)
+    threads = [rec["params"] for rec in records if rec["method"] == "thread/start"]
+    turns = [rec["params"] for rec in records if rec["method"] == "turn/start"]
+    assert len(threads) == len(turns) == count
+    assert len({thread["cwd"] for thread in threads}) == count
+    assert len({turn["threadId"] for turn in turns}) == count
+    assert all(turn["input"] == [{"type": "text", "text": "private prompt"}] for turn in turns)
+    assert "Correction:" not in threads[0]["baseInstructions"]
+    assert all(
+        "Correction:" in thread["baseInstructions"]
+        and "private question" not in thread["baseInstructions"]
+        for thread in threads[1:]
+    )
+    assert caplog.text.count(metadata) == count - 1
+    assert "private" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("outcome", "error_type", "message"),
+    [
+        ({"error": "unauthorized"}, CodexAuthorizationError, "authorization was rejected"),
+        ({"error": "usageLimitExceeded"}, CodexError, "usage limit"),
+        ({"error": "modelNotFound"}, CodexError, "model is not available"),
+        (
+            {"completed_items": [{"type": "webSearch", "query": "private query"}]},
+            CodexDisallowedActionError,
+            "item_type=webSearch, has_questions=False",
+        ),
+        (
+            {"completed_items": [{"type": "plan", "questions": _QUESTION["questions"]}]},
+            CodexDisallowedActionError,
+            "item_type=plan, has_questions=True",
+        ),
+    ],
+)
+def test_later_failure_prevents_a_question_retry(codex_state, outcome, error_type, message):
+    _prepare(codex_state, turns=[{"events": [_event(_QUESTION, "item/completed")], **outcome}])
+    with pytest.raises(error_type, match=message) as error:
+        _text_completion()
+    assert "private" not in str(error.value)
+    assert _requests(codex_state).count("turn/start") == 1
+
+
 def test_codex_unauthenticated_fails_without_model_request(codex_state, monkeypatch):
     monkeypatch.setenv("LLM_API_KEY", "must-not-fallback")
     with pytest.raises(CodexAuthorizationError, match="codex_auth.py login"):
@@ -211,8 +370,13 @@ def test_codex_unauthenticated_fails_without_model_request(codex_state, monkeypa
     [
         ({"unsafe": "feature"}, "disabled tool settings", 0),
         ({"unsafe": "thread"}, "isolated thread settings", 0),
+        ({"unsafe": "model"}, "isolated thread settings", 0),
         ({"turns": [{"approval": True}]}, "does not allow", 1),
-        ({"turns": [{"tool_event": True}]}, "does not allow", 1),
+        (
+            {"turns": [{"events": [{"method": "model/rerouted"}]}]},
+            "did not use the requested model",
+            1,
+        ),
         ({"turns": [{"malformed": True}]}, "invalid protocol", 1),
         ({"turns": [{"error": "usageLimitExceeded"}]}, "usage limit", 1),
         ({"turns": [{"error": "unauthorized"}]}, "codex_auth.py login", 1),
@@ -237,9 +401,10 @@ def test_codex_closes_instead_of_replaying_or_falling_back(
         os.kill(report["pid"], 0)
 
 
-def test_codex_does_not_retry_an_in_flight_turn_after_timeout(codex_state):
+@pytest.mark.parametrize("events", [[], [_event(_QUESTION, "item/completed")]])
+def test_codex_does_not_retry_an_in_flight_turn_after_timeout(codex_state, events):
     pytest.importorskip("tenacity")
-    _prepare(codex_state, turns=[{"stall": True}])
+    _prepare(codex_state, turns=[{"events": events, "stall": True}])
     config = load_experiment_config(
         REPO / "configs" / "codex-oauth-astra-xhigh.yaml",
         {"llm.roles.researcher.timeout_seconds": 1, "llm.roles.researcher.max_retries": 2},
