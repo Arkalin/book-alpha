@@ -332,3 +332,54 @@ def test_unsupported_epub_explains_what_failed(tmp_path, monkeypatch, case, mess
     with pytest.raises(ValueError, match=message) as info:
         list(epub.read_epub(path))
     assert str(path) in str(info.value)
+
+
+def test_epub2_offline_daisy_and_strict_xhtml(tmp_path):
+    path = tmp_path / "offline.epub"
+    members = book_members("2.0")
+    members["EPUB/navigation.ncx"] = (
+        '<!DOCTYPE ncx PUBLIC "-//NISO//DTD ncx 2005-1//EN" '
+        '"http://www.daisy.org/z3986/2005/ncx-2005-1.dtd">' + members["EPUB/navigation.ncx"]
+    )
+    members["EPUB/Text/a.xhtml"] = xhtml(
+        "<h1>Strict chapter</h1><p>Body from an EPUB 2 section.</p>",
+        doctype='<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" '
+        '"http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd">',
+    )
+    write_epub(path, members)
+    assert any("Strict chapter" in s.chapter for s in epub.read_epub(path))
+
+
+def test_epub_local_external_dtd_is_not_opened(tmp_path):
+    dtd = tmp_path / "sentinel.dtd"
+    # An invalid external DTD must not be read; a default local loader would reject it.
+    dtd.write_text("<!ENTITY malformed")
+    path = tmp_path / "offline.epub"
+    members = book_members("2.0")
+    members["EPUB/Text/a.xhtml"] = xhtml(
+        "<h1>Local DTD is ignored</h1><p>Body.</p>",
+        doctype=f'<!DOCTYPE html SYSTEM "{dtd.as_uri()}">',
+    )
+    write_epub(path, members)
+    assert any("Local DTD is ignored" in s.chapter for s in epub.read_epub(path))
+
+
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        '<!ENTITY custom "unsafe">',
+        '<!ENTITY % custom "unsafe">',
+        '<!ENTITY custom SYSTEM "{sentinel}">',
+        '<!ENTITY % custom SYSTEM "{sentinel}">',
+    ],
+)
+def test_epub_rejects_internal_parameter_and_external_entity_declarations(tmp_path, declaration):
+    dtd = tmp_path / "sentinel.dtd"
+    dtd.write_text("Must not be read")
+    declaration = declaration.format(sentinel=dtd.as_uri())
+    members = book_members("2.0")
+    members["EPUB/Text/a.xhtml"] = xhtml("<p>Body.</p>", doctype=f"<!DOCTYPE html [{declaration}]>")
+    path = tmp_path / "entities.epub"
+    write_epub(path, members)
+    with pytest.raises(ValueError, match="custom XML entities"):
+        list(epub.read_epub(path))

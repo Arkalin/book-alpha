@@ -87,7 +87,9 @@ def test_evolution_cli_routes_auth_without_fallback(
     pytest.importorskip("tenacity")
     pytest.importorskip("openai")
     base_url, api_calls = legacy_endpoint
-    experiment = "codex-oauth.yaml" if provider == "codex_oauth" else "ablations/no_rag.yaml"
+    experiment = (
+        "codex-oauth-astra-xhigh.yaml" if provider == "codex_oauth" else "ablations/no_rag.yaml"
+    )
     cfg = make_sample(
         load_experiment_config(
             repo_root / "configs" / experiment,
@@ -158,6 +160,16 @@ def test_evolution_cli_routes_auth_without_fallback(
         assert expired.returncode == 1 and "codex_auth.py login" in expired.stderr
         assert load_manifest(runs / "expired").status == "failed"
         assert not api_calls
+        requests = [
+            json.loads(line)
+            for line in (codex_state / "profile" / "rpc.jsonl").read_text().splitlines()
+        ]
+        assert [req["params"]["effort"] for req in requests if req["method"] == "turn/start"] == [
+            "xhigh"
+        ] * 4
+        assert {req["params"]["model"] for req in requests if req["method"] == "thread/start"} == {
+            "gpt-6.2-astra"
+        }
     else:
         assert not codex_state.exists()
         assert api_calls == [

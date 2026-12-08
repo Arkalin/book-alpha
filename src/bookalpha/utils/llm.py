@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -25,6 +26,10 @@ class LLMInvocationError(RuntimeError):
 
 class StructuredOutputError(LLMInvocationError):
     """The model's answer could not be parsed or validated as structured output."""
+
+
+class ToolArgumentError(ValueError):
+    """User/model supplied an argument that can be corrected in the next tool round."""
 
 
 class UsageCallback(Protocol):
@@ -53,6 +58,7 @@ class ToolSpec:
     description: str
     parameters: dict[str, Any]
     handler: Callable[[dict[str, Any]], Any]
+    fail_on_service_error: bool = False
 
 
 _JSON_FENCE = re.compile(r"```(?:json\b)?[ \t]*(.*?)```", re.IGNORECASE | re.DOTALL)
@@ -176,7 +182,12 @@ def _run_tool(tool: ToolSpec | None, name: str, arguments: Any) -> str:
         return json.dumps(tool.handler(parsed), ensure_ascii=False, default=_dump_tool_model)
     except NotImplementedError:
         raise
+    except ToolArgumentError as exc:
+        return json.dumps({"error": str(exc)}, ensure_ascii=False)
     except Exception as exc:
+        if tool.fail_on_service_error:
+            raise LLMInvocationError(f"Retrieval service failed for {tool.name}") from exc
+        logging.getLogger(__name__).warning("Tool %s failed: %s", tool.name, type(exc).__name__)
         return json.dumps({"error": str(exc)}, ensure_ascii=False)
 
 
@@ -430,7 +441,14 @@ def create_llm_client(
     if client is None and config.provider.protocol == "codex_oauth":
         from .codex_completion import CodexCompletion
 
-        completion_transport = CodexCompletion(role_config.model, role_config.timeout_seconds)
+        if role_config.reasoning_effort is None:
+            completion_transport = CodexCompletion(role_config.model, role_config.timeout_seconds)
+        else:
+            completion_transport = CodexCompletion(
+                role_config.model,
+                role_config.timeout_seconds,
+                reasoning_effort=role_config.reasoning_effort,
+            )
     elif client is None:
         key_env = config.provider.api_key_env
         api_key = os.environ.get(key_env, "").strip()

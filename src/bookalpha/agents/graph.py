@@ -40,11 +40,13 @@ from .memory import (
     append_evolution_node,
     append_experience_entry,
     load_chapter_coverage,
+    load_chunk_libraries,
     load_events,
     load_evolution_tree,
     load_experience_memory,
     load_manifest,
     record_chapter_coverage,
+    save_chunk_libraries,
     save_manifest,
     update_chapter_coverage,
 )
@@ -177,7 +179,10 @@ def _replace_persisted_node(run_dir: Path, replacement: EvolutionNode) -> None:
 def _record_node_coverage(ctx: RuntimeContext, node: EvolutionNode) -> None:
     assert ctx.coverage is not None
     chapters = aggregate_chapter_coverage(
-        ctx.exp_id, [node], chunk_library_map=ctx.chunk_library_map
+        ctx.exp_id,
+        [node],
+        chunk_library_map=ctx.chunk_library_map,
+        authoritative_libraries=ctx.services.chunk_libraries is not None,
     )
     for chapter in chapters.entries:
         record_chapter_coverage(
@@ -294,6 +299,16 @@ class _SeedRun:
     ) -> SeedGraphState:
         history = self.history()
         if self.persist:
+            cited_libraries = {
+                claim.chunk_id: self.ctx.chunk_library_map[claim.chunk_id]
+                for claim in node.source_claim
+                if claim.chunk_id in self.ctx.chunk_library_map
+            }
+            if cited_libraries:
+                saved_libraries = load_chunk_libraries(self.ctx.run_dir)
+                if not cited_libraries.items() <= saved_libraries.items():
+                    saved_libraries.update(cited_libraries)
+                    save_chunk_libraries(self.ctx.run_dir, saved_libraries)
             append_evolution_node(self.ctx.run_dir, node)
         self.ctx.nodes.append(node)
         # Count the evaluation only after its node is available for recovery.
@@ -873,9 +888,25 @@ def _restore_run_progress(ctx: RuntimeContext, manifest: RunManifest) -> list[Ev
         raise ValueError(f"Cannot resume: budget is below {ctx.evaluated} persisted evaluations")
 
     ctx.experiences = load_experience_memory(ctx.run_dir)
-    ctx.coverage = load_chapter_coverage(ctx.run_dir) or aggregate_chapter_coverage(
-        ctx.exp_id, ctx.nodes
-    )
+    saved_libraries = load_chunk_libraries(ctx.run_dir)
+    if ctx.services.chunk_libraries is not None:
+        ctx.chunk_library_map.update(ctx.services.chunk_libraries())
+        if not saved_libraries.items() <= ctx.chunk_library_map.items():
+            raise ValueError("Saved source libraries disagree with the pinned index")
+        ctx.coverage = aggregate_chapter_coverage(
+            ctx.exp_id,
+            ctx.nodes,
+            chunk_library_map=ctx.chunk_library_map,
+            authoritative_libraries=True,
+            updated_at=datetime.now(UTC),
+        )
+    else:
+        ctx.chunk_library_map.update(saved_libraries)
+        ctx.coverage = load_chapter_coverage(ctx.run_dir) or aggregate_chapter_coverage(
+            ctx.exp_id,
+            ctx.nodes,
+            chunk_library_map=ctx.chunk_library_map,
+        )
     usage_path = ctx.run_dir / "usage.json"
     if usage_path.exists():
         ctx.usage = load_usage_summary(usage_path)
@@ -1179,6 +1210,21 @@ def _run_locked_evolution_loop(
     resolved_services, index_version = _resolve_run_services(
         config, run_dir, services, resume=resume
     )
+    release_path: Path | None = None
+    release_digest: str | None = None
+    if index_version is not None:
+        from bookalpha.rag.index import RUN_INDEX_RELEASE_FILE, IndexLayout
+
+        release_path = run_dir / RUN_INDEX_RELEASE_FILE
+        release_digest = IndexLayout(config.rag).release_digest(index_version)
+        if resume:
+            saved = (
+                release_path.read_text(encoding="ascii").strip()
+                if release_path.exists()
+                else (None)
+            )
+            if saved != release_digest:
+                raise ValueError("Cannot resume: the pinned RAG release manifest changed")
     ctx = _load_runtime_context(
         config, resolved_services, exp_id=exp_id, run_dir=run_dir, on_event=on_event
     )
@@ -1192,6 +1238,8 @@ def _run_locked_evolution_loop(
             from bookalpha.rag.index import save_run_index_version
 
             save_run_index_version(run_dir, index_version)
+        if release_path is not None and release_digest is not None:
+            release_path.write_text(release_digest + "\n", encoding="ascii")
     else:
         events = _restore_run_progress(ctx, manifest)
         _rebuild_accepted_pool(ctx)

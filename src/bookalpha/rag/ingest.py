@@ -7,10 +7,11 @@ import logging
 import os
 from bisect import bisect_right
 from collections import Counter
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 from zipfile import BadZipFile, ZipFile
 
@@ -19,9 +20,17 @@ from bookalpha.schemas import ChunkMetadata, KnowledgeCard, LibraryType
 from bookalpha.schemas.rag import EpubLocation
 
 from . import providers
+from .build_plan import BuildPlan
 from .index import IndexLayout, write_index
+from .local_tags import NoMechanism
 from .parsing import parse_book_pdf as parse_book_pdf
 from .parsing import passages, prose_passages
+
+if TYPE_CHECKING:
+    from .epub import EpubSection
+
+Tagger = Callable[[str, dict[str, Any]], providers.Annotation]
+Section = tuple[str, str, int | None, EpubLocation | None, str]
 
 
 def _card(
@@ -35,6 +44,7 @@ def _card(
     chunk_id: str,
     citation: str | None,
     llm: LLMConfig,
+    tagger: Tagger | None = None,
 ) -> KnowledgeCard:
     source = {
         "book": book,
@@ -43,7 +53,7 @@ def _card(
         "library_type": library_type,
         **({"epub_location": epub_location.model_dump(mode="json")} if epub_location else {}),
     }
-    tags = providers.annotate(text, source, llm)
+    tags = tagger(text, source) if tagger is not None else providers.annotate(text, source, llm)
     return KnowledgeCard.model_validate(
         {**source, **tags.model_dump(), "chunk_id": chunk_id, "citation": citation}
     )
@@ -64,9 +74,11 @@ def distill_knowledge_card(chunk: ChunkMetadata, config: RAGConfig) -> Knowledge
 
 
 def _records(
-    sections: Iterable[tuple[str, str, int | None, EpubLocation | None, str]],
+    sections: Iterable[Section],
     library_type: LibraryType,
     llm: LLMConfig,
+    *,
+    tagger: Tagger | None = None,
 ) -> Iterator[tuple[ChunkMetadata, KnowledgeCard]]:
     occurrences: Counter[str] = Counter()
     for book, chapter, page, location, text in sections:
@@ -77,17 +89,23 @@ def _records(
         digest = hashlib.sha256("\0".join(identity).encode()).hexdigest()[:24]
         occurrences[digest] += 1
         position = location.label() if location is not None else f"p. {page}"
-        card = _card(
-            text,
-            book=book,
-            chapter=chapter,
-            page=page,
-            epub_location=location,
-            library_type=library_type,
-            chunk_id=f"{digest}-{occurrences[digest]}",
-            llm=llm,
-            citation=f"{book}, {chapter}, {position}",
-        )
+        try:
+            card = _card(
+                text,
+                book=book,
+                chapter=chapter,
+                page=page,
+                epub_location=location,
+                library_type=library_type,
+                chunk_id=f"{digest}-{occurrences[digest]}",
+                llm=llm,
+                citation=f"{book}, {chapter}, {position}",
+                tagger=tagger,
+            )
+        except (NoMechanism, providers.UnsafeAnnotation):
+            if tagger is None:
+                raise
+            continue
         raw = card.model_dump(exclude={"applicable_regimes", "failure_modes", "text", "is_card"})
         yield ChunkMetadata(**raw, text=text), card
 
@@ -119,26 +137,32 @@ def _epub_chunks(
         raise ImportError("EPUB ingestion requires lxml; install bookalpha[rag].") from exc
 
     for section in read_epub(path):
-        starts = []
-        offset = 0
-        for paragraph in section.paragraphs:
-            starts.append(offset)
-            offset += len(paragraph) + 2  # The canonical separator is a blank line.
-        for start, text in prose_passages("\n\n".join(section.paragraphs), config.chunking):
-            index = bisect_right(starts, start) - 1
-            yield (
-                section.book,
-                section.chapter,
-                None,
-                EpubLocation(
-                    source_path=relative_path,
-                    member=section.member,
-                    section=section.section,
-                    block=section.first_block + index,
-                    character=start - starts[index] + 1,
-                ),
-                text,
-            )
+        yield from _epub_section_chunks(section, relative_path, config)
+
+
+def _epub_section_chunks(
+    section: EpubSection, relative_path: str, config: RAGConfig
+) -> Iterator[tuple[str, str, None, EpubLocation, str]]:
+    starts = []
+    offset = 0
+    for paragraph in section.paragraphs:
+        starts.append(offset)
+        offset += len(paragraph) + 2  # The canonical separator is a blank line.
+    for start, text in prose_passages("\n\n".join(section.paragraphs), config.chunking):
+        index = bisect_right(starts, start) - 1
+        yield (
+            section.book,
+            section.chapter,
+            None,
+            EpubLocation(
+                source_path=relative_path,
+                member=section.member,
+                section=section.section,
+                block=section.first_block + index,
+                character=start - starts[index] + 1,
+            ),
+            text,
+        )
 
 
 def _read_pdf(path: Path, config: RAGConfig) -> str:
@@ -171,13 +195,17 @@ def _library_records(
 
 
 def build_dual_library_indexes(
-    config: RAGConfig, *, llm: LLMConfig | None = None
+    config: RAGConfig, *, llm: LLMConfig | None = None, build_plan: BuildPlan | None = None
 ) -> dict[str, Path]:
     llm = llm or providers.settings()
+    if build_plan is not None:
+        from .planned_build import build_planned_indexes
+
+        return build_planned_indexes(config, llm, build_plan)
     layout = IndexLayout(config)
     version = uuid4().hex
     paths = layout.archives(version)
-    with ExitStack() as unpublished:
+    with layout.publish_lock(), ExitStack() as unpublished:
         total = 0
         for library, path in paths.items():
             path.parent.mkdir(parents=True)

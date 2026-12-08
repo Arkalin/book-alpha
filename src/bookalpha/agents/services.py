@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol
+from zipfile import is_zipfile
 
 from bookalpha.schemas import SplitMode
 
@@ -19,7 +20,7 @@ if TYPE_CHECKING:
         LLMConfig,
         RetrievalConfig,
     )
-    from bookalpha.schemas import ChapterContext, RetrievalResult, SandboxReport
+    from bookalpha.schemas import ChapterContext, LibraryType, RetrievalResult, SandboxReport
     from bookalpha.utils.llm import RoleLLMClient, UsageCallback
 
 
@@ -206,6 +207,7 @@ class EvolutionServices:
     llm_client_factory: _LLMClientFactory = _default_llm_client_factory
     retrieval: RetrievalConfig | None = None
     load_diagnostic_context: Callable[[BaseConfig, pd.DataFrame], pd.DataFrame] | None = None
+    chunk_libraries: Callable[[], dict[str, LibraryType]] | None = None
 
 
 def default_evolution_services(
@@ -225,4 +227,8 @@ def default_evolution_services(
         get_chapter_context=tools.get_chapter_context,
         retrieval=config.rag.retrieval,
         load_diagnostic_context=_default_diagnostic_context,
+        chunk_libraries=tools.chunk_libraries
+        if index_version
+        and all(is_zipfile(path) for path in tools.layout.archives(index_version).values())
+        else None,
     )

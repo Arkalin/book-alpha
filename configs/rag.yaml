@@ -29,3 +29,5 @@ rag:
     default_view: "mechanism_card"
     include_proxyable: true
     filter_non_transferable: true
+    agent_cards_only: false
+    allow_critic_source_excerpts: false

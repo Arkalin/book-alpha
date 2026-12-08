@@ -6,10 +6,12 @@ import json
 import os
 import re
 import time
+from collections.abc import Callable
 from functools import lru_cache
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, urlopen
 
 import numpy as np
 from dotenv import load_dotenv
@@ -17,6 +19,15 @@ from pydantic import BaseModel, Field
 
 from bookalpha.config import EndpointConfig, LLMConfig, ModelEndpointConfig, load_llm_config
 from bookalpha.schemas.common import AVAILABLE_FIELDS, DecaySymptom, FactorFamily, Transferability
+
+LOOPBACK = frozenset({"127.0.0.1", "::1", "localhost"})
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(
+        self, req: Request, fp: Any, code: int, msg: str, headers: Any, newurl: str
+    ) -> Request | None:
+        return None
 
 
 @lru_cache(maxsize=4)
@@ -41,9 +52,13 @@ def _post(
     if key:
         headers["Authorization"] = f"Bearer {key}"
     request = Request(f"{base.rstrip('/')}/{route}", json.dumps(payload).encode(), headers)
+    opener: Callable[..., Any] = urlopen
+    if urlsplit(base).hostname in LOOPBACK:
+        # An offline model must not route corpus/card text through a system proxy or redirect.
+        opener = build_opener(ProxyHandler({}), _NoRedirect()).open
     for attempt in range(retries + 1):
         try:
-            with urlopen(request, timeout=timeout) as response:
+            with opener(request, timeout=timeout) as response:
                 result = json.load(response)
             if not isinstance(result, dict):
                 raise ValueError(f"Invalid JSON object from {route}")
@@ -69,6 +84,10 @@ class Annotation(BaseModel):
     mechanism_summary: str = Field(min_length=1)
     applicable_regimes: list[str]
     failure_modes: list[str]
+
+
+class UnsafeAnnotation(ValueError):
+    """A card would export source text or a recipe beyond the permitted abstraction."""
 
 
 def annotate(text: str, source: dict[str, Any], cfg: LLMConfig) -> Annotation:
@@ -105,14 +124,61 @@ def annotate(text: str, source: dict[str, Any], cfg: LLMConfig) -> Annotation:
         role.max_retries,
     )
     tags = Annotation.model_validate_json(result["choices"][0]["message"]["content"])
+    return validate_annotation(tags)
+
+
+_LATEX = r"\\(?:begin\{|frac\{|\[|\()|\$[^\$\n]+\$|\$\$"
+_FORMULA = re.compile(_LATEX + r"|[∑∏∫√∂≤≥]|\b[\w.)\]]+\s*[:+*/-]?=\s*[^=\s]")
+_PROSE_TOKENS = re.compile(r"[\u3400-\u9fff]|[a-z0-9_]+", re.I)
+
+
+def validate_annotation(tags: Annotation, *, source_text: str | None = None) -> Annotation:
+    """Validate shared claims; planned builds additionally gate model-visible prose."""
     prose = [
         tags.mechanism_summary,
         *tags.proxy_hints,
         *tags.applicable_regimes,
         *tags.failure_modes,
     ]
-    if any(re.search(r"\\(?:begin\{|frac\{|\[|\()|\$[^\$\n]+\$|\$\$", field) for field in prose):
-        raise ValueError("Tagger returned a formula in the mechanism card")
+    if source_text is None:
+        if any(re.search(_LATEX, field) for field in prose):
+            raise ValueError("Tagger returned a formula in the mechanism card")
+    else:
+        visible = [*prose, *tags.required_fields, *tags.unimplementable_fields]
+        if (
+            len(visible) > 28
+            or sum(map(len, visible)) > 1600
+            or any(
+                not field.strip()
+                or len(field) > 400
+                or _FORMULA.search(field)
+                or re.search(r"`|~~~|\b(?:def|import)\s+\w+|\d+[.%％]\d*|\d{2,}", field)
+                for field in visible
+            )
+        ):
+            raise UnsafeAnnotation("Visible card contains a formula, code, or unbounded prose")
+        if any(
+            not re.fullmatch(r"[a-z][a-z0-9_]{0,39}", name)
+            for name in [*tags.required_fields, *tags.unimplementable_fields]
+        ):
+            raise UnsafeAnnotation("Card fields must be canonical identifiers")
+        source = _PROSE_TOKENS.findall(source_text.lower())
+        for field in visible:
+            tokens = _PROSE_TOKENS.findall(field.lower())
+            for length, cjk in ((9, False), (24, True)):
+                # Match runs of words (English) or characters (Chinese), not isolated keywords.
+                hits = {
+                    tuple(tokens[i : i + length])
+                    for i in range(len(tokens) - length + 1)
+                    if all(
+                        ("\u3400" <= token[0] <= "\u9fff") == cjk
+                        for token in tokens[i : i + length]
+                    )
+                }
+                if hits and any(
+                    tuple(source[i : i + length]) in hits for i in range(len(source) - length + 1)
+                ):
+                    raise UnsafeAnnotation("Visible card copies a substantial run of source text")
     missing = set(tags.required_fields).difference(AVAILABLE_FIELDS)
     tags.unimplementable_fields = sorted(missing.union(tags.unimplementable_fields))
     if tags.transferability == Transferability.DIRECT and tags.unimplementable_fields:

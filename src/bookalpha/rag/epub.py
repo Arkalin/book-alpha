@@ -98,7 +98,7 @@ class _ZipInput(io.BufferedReader):
 class _NoExternalResources(etree.Resolver):
     def resolve(self, url: str, public_id: str | None, context: object) -> object:
         # Accept legacy XHTML doctypes without ever opening their DTDs.
-        return self.resolve_empty(context)
+        return self.resolve_string(b"", context)
 
 
 def _target(base: str, href: str) -> tuple[str, str]:

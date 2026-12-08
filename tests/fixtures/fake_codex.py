@@ -22,6 +22,8 @@ def model_turn(req, profile, options, thread):
     turn = {"id": f"local-turn-{index}", "status": "inProgress"}
     event_params = {"threadId": thread, "turnId": turn["id"]}
     outcome = options["turns"][index]
+    if "effort" in outcome:
+        assert params["effort"] == outcome["effort"]
     emit(id=req["id"], result={"turn": turn})
     if outcome.get("approval"):
         emit(id=900, method="item/commandExecution/requestApproval", params=event_params)
@@ -131,6 +133,23 @@ def main():
             }
             if options.get("unsafe") == "feature":
                 result["data"][0]["enabled"] = True
+        elif method == "model/list":
+            if "cursor" not in req["params"]:
+                result = {"data": [], "nextCursor": "second-page"}
+            else:
+                assert req["params"]["cursor"] == "second-page"
+                result = {
+                    "data": [
+                        {
+                            "model": model,
+                            "supportedReasoningEfforts": [
+                                {"reasoningEffort": effort}
+                                for effort in options.get("efforts", ["low", "xhigh"])
+                            ],
+                        }
+                        for model in ("gpt-6.2-astra", "gpt-6.2-sol")
+                    ]
+                }
         elif method == "thread/start":
             params = req["params"]
             assert params["environments"] == [] and not params.get("dynamicTools")
@@ -138,6 +157,7 @@ def main():
             assert params["ephemeral"] is True and params["approvalPolicy"] == "never"
             assert params["sandbox"] == "read-only" and params["modelProvider"] == "openai"
             assert params["cwd"] == str(Path.cwd())
+            assert "effort" not in params
             result = {
                 "thread": {"id": thread, "ephemeral": True},
                 "model": params["model"],

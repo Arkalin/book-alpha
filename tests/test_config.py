@@ -90,6 +90,25 @@ def test_codex_overlay_is_explicit_and_round_trips(tmp_path: Path) -> None:
         load_experiment_config(FULL_CONFIG, {"llm.provider.protocol": "codex-oauth"})
 
 
+def test_astra_xhigh_overlay_uses_explicit_effort_for_online_roles(tmp_path: Path) -> None:
+    path = CONFIG_DIR / "codex-oauth-astra-xhigh.yaml"
+    original = load_experiment_config(CONFIG_DIR / "codex-oauth.yaml")
+    cfg = load_experiment_config(path)
+    for name in ("researcher", "diagnostician", "critic", "coder"):
+        role = getattr(cfg.llm.roles, name)
+        assert (role.model, role.reasoning_effort, role.timeout_seconds) == (
+            "gpt-6.2-astra",
+            "xhigh",
+            900,
+        )
+        assert getattr(original.llm.roles, name).reasoning_effort is None
+    assert cfg.llm.roles.offline_tagger == original.llm.roles.offline_tagger
+    assert cfg.rag.retrieval.agent_cards_only
+    assert load_experiment_config(save_config_snapshot(cfg, tmp_path / "config.yaml")) == cfg
+    with pytest.raises(ValidationError, match="reasoning_effort"):
+        load_experiment_config(path, {"llm.roles.critic.reasoning_effort": "extra-high"})
+
+
 @pytest.mark.parametrize(
     ("domain", "draft_keys"),
     [

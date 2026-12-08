@@ -7,6 +7,7 @@ import json
 import os
 import re
 from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -19,6 +20,7 @@ from bookalpha.schemas import ChunkMetadata, KnowledgeCard, LibraryType
 from . import providers
 
 RUN_INDEX_VERSION_FILE = "rag_index_version.json"
+RUN_INDEX_RELEASE_FILE = "rag_index_release.sha256"
 
 
 def _validate_version(version: object, source: Path) -> str:
@@ -83,6 +85,16 @@ class IndexLayout:
             for lib, directory in self.directories.items()
         }
 
+    @contextmanager
+    def publish_lock(self) -> Iterator[None]:
+        self.pointer.parent.mkdir(parents=True, exist_ok=True)
+        lock = self.pointer.with_suffix(".build-lock")
+        lock.mkdir(mode=0o700)
+        try:
+            yield
+        finally:
+            lock.rmdir()
+
     def published_version(self) -> str | None:
         try:
             version = self.pointer.read_text(encoding="ascii").strip()
@@ -96,6 +108,23 @@ class IndexLayout:
             # Indexes built before versioned publication remain readable during migration.
             return {lib: directory / "hybrid.zip" for lib, directory in self.directories.items()}
         return self.archives(version)
+
+    def release_digest(self, version: str) -> str | None:
+        """Verify a planned release and return the digest to persist alongside the run pin."""
+        paths = self.archives(version)
+        path = paths[LibraryType.ALPHA_IDEA].with_name("manifest.json")
+        if not path.exists():
+            return None
+        data = path.read_bytes()
+        manifest = json.loads(data)
+        if manifest.get("version") != version or manifest.get("release") != "strict":
+            raise ValueError("Index manifest is not for the pinned strict release")
+        for library, archive in paths.items():
+            with archive.open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            if digest != manifest["archives"][library.value]["sha256"]:
+                raise ValueError(f"Pinned {library.value} archive SHA-256 mismatch")
+        return hashlib.sha256(data).hexdigest()
 
 
 def tokenize(text: str) -> list[str]:
@@ -123,7 +152,11 @@ def card_document(card: KnowledgeCard) -> str:
 
 
 def write_index(
-    path: Path, records: Iterator[tuple[ChunkMetadata, KnowledgeCard]], llm: LLMConfig
+    path: Path,
+    records: Iterator[tuple[ChunkMetadata, KnowledgeCard]],
+    llm: LLMConfig,
+    *,
+    source_positions: list[tuple[str, int]] | None = None,
 ) -> int:
     import faiss  # type: ignore[import-not-found,import-untyped]
 
@@ -158,6 +191,10 @@ def write_index(
         if index is not None:
             archive.writestr("dense.faiss", faiss.serialize_index(index).tobytes())
         archive.writestr("embedding-model", llm.embedding.model)
+        if source_positions is not None:
+            if len(source_positions) != count:
+                raise ValueError("Source position count does not match index records")
+            archive.writestr("source-positions.json", json.dumps(source_positions))
     return count
 
 
@@ -169,9 +206,15 @@ class LibraryIndex:
         self.chunks: list[ChunkMetadata] = []
         self.cards: list[KnowledgeCard] = []
         self.positions: dict[str, int] = {}
+        self.source_positions: list[tuple[str, int]] = []
         corpus = []
         with ZipFile(path) as archive:
             self.model = archive.read("embedding-model").decode()
+            if "source-positions.json" in archive.namelist():
+                self.source_positions = [
+                    (str(source), int(ordinal))
+                    for source, ordinal in json.loads(archive.read("source-positions.json"))
+                ]
             with archive.open("records.jsonl") as records:
                 for line in records:
                     raw, card, tokens = json.loads(line)
@@ -186,6 +229,8 @@ class LibraryIndex:
                 else None
             )
         self.sparse = BM25Okapi(corpus) if corpus else None
+        if self.source_positions and len(self.source_positions) != len(self.chunks):
+            raise ValueError("Invalid index source positions")
 
     def candidates(
         self, query: str, eligible: set[int], k: int, rrf: int, embedding: ModelEndpointConfig

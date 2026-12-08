@@ -6,7 +6,7 @@ import ast
 import json
 import re
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from bookalpha.schemas import (
     AgentDecision,
@@ -18,7 +18,7 @@ from bookalpha.schemas import (
     RevisionPlan,
     Transferability,
 )
-from bookalpha.utils.llm import ToolSpec
+from bookalpha.utils.llm import LLMInvocationError, ToolArgumentError, ToolSpec
 
 from .memory import format_chapter_coverage_hint, select_relevant_experiences
 from .prompts import get_role_prompt
@@ -60,12 +60,31 @@ def _build_rag_tools(
     mechanism_cards: dict[str, RetrievalResult] | None = None,
 ) -> list[ToolSpec]:
     defaults = services.retrieval
-    view = defaults.default_view if defaults else "mechanism_card"
+    cards_only = defaults is not None and defaults.agent_cards_only
+    view = defaults.default_view if defaults and not cards_only else "mechanism_card"
     proxyable = defaults.include_proxyable if defaults else True
     top_k = defaults.top_k if defaults else 5
+    top_k_schema = {"type": "integer", "default": top_k}
+    if cards_only:
+        top_k_schema.update(minimum=1, maximum=top_k)
     ebook_citation = " For an EPUB SourceClaim, copy page as null, not the EPUB locator number."
 
+    def requested_limit(args: dict[str, Any]) -> int:
+        if cards_only and (
+            type(value := args.get("top_k", top_k)) is not int or not 1 <= value <= top_k
+        ):
+            raise ToolArgumentError(f"top_k must be an integer between 1 and {top_k}")
+        return cast(int, args.get("top_k", top_k))
+
     def record(results: list[RetrievalResult]) -> list[RetrievalResult]:
+        if cards_only and (
+            len(results) > top_k
+            or any(
+                item.view != "mechanism_card" or item.text is not None or not item.is_card
+                for item in results
+            )
+        ):
+            raise LLMInvocationError("Cards-only RAG returned non-card evidence")
         for item in results:
             if chunk_library_map is not None:
                 chunk_library_map[item.chunk_id] = item.library_type
@@ -78,6 +97,10 @@ def _build_rag_tools(
         return results
 
     def search_ideas(args: dict[str, Any]) -> list[RetrievalResult]:
+        if cards_only and args.get("view", view) != "mechanism_card":
+            raise ToolArgumentError("This role can only retrieve mechanism_cards")
+        if cards_only and (not isinstance(args.get("query"), str) or not args["query"].strip()):
+            raise ToolArgumentError("Provide a nonempty query")
         return record(
             services.search_alpha_ideas(
                 args["query"],
@@ -85,14 +108,21 @@ def _build_rag_tools(
                 exclude_chapters=args.get("exclude_chapters"),
                 view=args.get("view", view),
                 include_proxyable=args.get("include_proxyable", proxyable),
-                top_k=args.get("top_k", top_k),
+                top_k=requested_limit(args),
             )
         )
 
     def search_remediation(args: dict[str, Any]) -> list[RetrievalResult]:
+        if cards_only and (
+            not isinstance(args.get("query"), str)
+            or not isinstance(args.get("symptoms"), list)
+            or not all(isinstance(s, str) for s in args["symptoms"])
+            or not (args["query"].strip() or args["symptoms"])
+        ):
+            raise ToolArgumentError("Provide a query string and a list of symptoms")
         return record(
             services.search_remediation(
-                args["symptoms"], args["query"], top_k=args.get("top_k", top_k)
+                args["symptoms"], args["query"], top_k=requested_limit(args)
             )
         )
 
@@ -101,7 +131,11 @@ def _build_rag_tools(
         tools.append(
             ToolSpec(
                 name="search_alpha_ideas",
-                description="Search the alpha idea library for mechanisms or raw source chunks."
+                description=(
+                    "Search the alpha idea library for mechanism cards."
+                    if cards_only
+                    else "Search the alpha idea library for mechanisms or raw source chunks."
+                )
                 + ebook_citation,
                 parameters={
                     "type": "object",
@@ -111,15 +145,18 @@ def _build_rag_tools(
                         "exclude_chapters": {"type": "array", "items": {"type": "string"}},
                         "view": {
                             "type": "string",
-                            "enum": ["mechanism_card", "raw_chunk"],
+                            "enum": ["mechanism_card"]
+                            if cards_only
+                            else ["mechanism_card", "raw_chunk"],
                             "default": view,
                         },
                         "include_proxyable": {"type": "boolean", "default": proxyable},
-                        "top_k": {"type": "integer", "default": top_k},
+                        "top_k": top_k_schema,
                     },
                     "required": ["query"],
                 },
                 handler=search_ideas,
+                fail_on_service_error=cards_only,
             )
         )
     if use_remediation_rag:
@@ -133,11 +170,12 @@ def _build_rag_tools(
                     "properties": {
                         "symptoms": {"type": "array", "items": {"type": "string"}},
                         "query": {"type": "string"},
-                        "top_k": {"type": "integer", "default": top_k},
+                        "top_k": top_k_schema,
                     },
                     "required": ["symptoms", "query"],
                 },
                 handler=search_remediation,
+                fail_on_service_error=cards_only,
             )
         )
     return tools
@@ -344,7 +382,20 @@ def run_critic(
                 f"{proposal.derivation_type.value} requires at least one source_claim.",
                 "Cite a verifiable source, or use first_principles if the mechanism is original.",
             )
+        guarded = services.retrieval is not None and services.retrieval.agent_cards_only
+        if (
+            guarded
+            and proposal.source_claim
+            and not (services.retrieval and services.retrieval.allow_critic_source_excerpts)
+        ):
+            return _reject_citation(
+                "Raw source excerpts are not authorized for the online Critic.",
+                "Use independently derived evidence or a source approved for excerpt disclosure.",
+            )
+        if guarded and len(proposal.source_claim) > 2:
+            return _reject_citation("Too many source claims.", "Cite at most two sources.")
         parts.append("Perform both layers. Use the prefetched source excerpts for Layer 1.")
+        evidence_chars = 0
         for claim in proposal.source_claim:
             try:
                 context = services.get_chapter_context(
@@ -375,7 +426,14 @@ def run_critic(
                     )
             if chunk_library_map is not None:
                 chunk_library_map[claim.chunk_id] = center.library_type
-            parts.append(_format_chapter_context(claim.chunk_id, context))
+            excerpt = _format_chapter_context(claim.chunk_id, context)
+            evidence_chars += len(excerpt)
+            if guarded and evidence_chars > 12_000:
+                return _reject_citation(
+                    "Source excerpts exceed the Critic evidence budget.",
+                    "Choose a shorter, directly relevant source.",
+                )
+            parts.append(excerpt)
 
     review = client.complete_structured(
         system_prompt=get_role_prompt("critic"),

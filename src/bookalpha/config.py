@@ -146,12 +146,16 @@ class ParserAPIConfig(StrictConfigModel):
     mineru_api_key_env: _EnvVarName
 
 
+ReasoningEffort = Literal["low", "medium", "high", "xhigh", "max", "ultra"]
+
+
 class RoleConfig(StrictConfigModel):
     model: str
     temperature: float
     max_tokens: int
     timeout_seconds: int
     max_retries: int
+    reasoning_effort: ReasoningEffort | None = None
 
 
 class RolesConfig(StrictConfigModel):
@@ -208,9 +212,13 @@ class RetrievalConfig(StrictConfigModel):
     default_view: str
     include_proxyable: bool
     filter_non_transferable: bool
+    agent_cards_only: bool = False
+    allow_critic_source_excerpts: bool = False
 
     @model_validator(mode="after")
     def validate_quota_sum(self) -> RetrievalConfig:
+        if self.agent_cards_only and not 1 <= self.top_k <= self.rerank_candidates <= 64:
+            raise ValueError("Cards-only retrieval requires top_k <= rerank_candidates <= 64")
         if self.direct_quota + self.proxyable_quota != self.top_k:
             raise ValueError("direct_quota and proxyable_quota must sum to top_k")
         return self

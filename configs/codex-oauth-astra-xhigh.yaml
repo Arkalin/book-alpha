@@ -1,0 +1,16 @@
+# Optional experiment overlay. Pair with an explicit, authorized local RAG configuration.
+includes:
+  - codex-oauth.yaml
+rag:
+  retrieval:
+    agent_cards_only: true
+llm:
+  roles:
+    researcher: &online
+      model: gpt-6.2-astra
+      reasoning_effort: xhigh
+      timeout_seconds: 900
+      max_retries: 1
+    critic: *online
+    coder: *online
+    diagnostician: *online

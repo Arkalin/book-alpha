@@ -172,6 +172,8 @@ python scripts/ingest_books.py --config configs/rag.yaml
 
 EPUB 支持未加密 EPUB 2/3 主书脊中的 XHTML 正文，包括中文。引文使用 EPUB 文件、包内文档、文本块和字符位置，不冒充印刷页码。建库仍调用配置好的标注和嵌入服务；先用[独立目录试导入](docs/rag-ingestion.md)，避免重建现有库。
 
+正式双库可选用 [Build Plan 发布流程](docs/rag-planned-build.md)：用 Poppler 或 macOS Vision 提取 PDF，在本地构建机制卡、原样导入认证修正库，并在切换版本前验收两库。原建库命令保持兼容。
+
 > **无需密钥的研究链路验收**：装好 `.[dev,all]` 后运行 `python -m pytest tests/integration`。该测试使用合成行情和脚本化模型响应，实际经过 Qlib、LangGraph、子进程沙箱和诊断；不创建 Test provider。真实 RAG 实验另需自备合法语料、市场数据以及模型端点。
 
 ---

@@ -7,6 +7,8 @@ from collections.abc import Iterator, Sequence
 from time import monotonic
 from typing import Any
 
+from bookalpha.config import ReasoningEffort
+
 from .codex import AppServer, CodexAuthorizationError, CodexError, CodexTimeout, open_app_server
 
 _TOOL_FIELDS = ("type", "text", "name", "arguments_json")
@@ -146,8 +148,38 @@ def _check_text_item(item: dict[str, Any]) -> None:
         raise CodexError("The Codex turn requested an action that BookAlpha does not allow.")
 
 
+def _require_effort(
+    server: AppServer, model: str, effort: ReasoningEffort, deadline: float
+) -> None:
+    params: dict[str, Any] = {"limit": 100}
+    cursors: set[str] = set()
+    while True:
+        result = server.request("model/list", params, deadline)
+        for entry in result.get("data", []):
+            if _dict(entry).get("model") == model:
+                if any(
+                    _dict(level).get("reasoningEffort") == effort
+                    for level in entry.get("supportedReasoningEfforts", [])
+                ):
+                    return
+                raise CodexError(
+                    f"The configured model does not support reasoning effort {effort}."
+                )
+        cursor = result.get("nextCursor")
+        if not isinstance(cursor, str) or not cursor or cursor in cursors:
+            raise CodexError("The configured model was not found in the Codex model directory.")
+        cursors.add(cursor)
+        params["cursor"] = cursor
+
+
 def _turn(
-    server: AppServer, thread_id: str, prompt: str, use_tools: bool, deadline: float
+    server: AppServer,
+    thread_id: str,
+    prompt: str,
+    use_tools: bool,
+    deadline: float,
+    *,
+    reasoning_effort: ReasoningEffort | None = None,
 ) -> tuple[str, dict[str, int]]:
     pending: list[dict[str, Any]] = []
     params: dict[str, Any] = {
@@ -158,6 +190,8 @@ def _turn(
     }
     if use_tools:
         params["outputSchema"] = _TOOL_ENVELOPE
+    if reasoning_effort is not None:
+        params["effort"] = reasoning_effort
     result = server.request("turn/start", params, deadline, notifications=pending)
     turn_id = _dict(result.get("turn")).get("id")
     if not isinstance(turn_id, str) or not turn_id:
@@ -196,9 +230,16 @@ def _message(text: str, tools: Sequence[dict[str, Any]], tool_id: str) -> dict[s
 
 
 class CodexCompletion:
-    def __init__(self, model: str, timeout_seconds: int) -> None:
+    def __init__(
+        self,
+        model: str,
+        timeout_seconds: int,
+        *,
+        reasoning_effort: ReasoningEffort | None = None,
+    ) -> None:
         self.model = model
         self.timeout_seconds = timeout_seconds
+        self.reasoning_effort = reasoning_effort
 
     def __call__(
         self, messages: list[dict[str, Any]], tools: Sequence[dict[str, Any]]
@@ -232,9 +273,18 @@ class CodexCompletion:
             with open_app_server(deadline) as server:
                 server.require_chatgpt(deadline)
                 server.require_tools_disabled(deadline)
+                if self.reasoning_effort is not None:
+                    _require_effort(server, self.model, self.reasoning_effort, deadline)
                 thread_id = _thread(server, self.model, system, deadline)
                 turn_requested = True
-                text, usage = _turn(server, thread_id, prompt, bool(tools), deadline)
+                text, usage = _turn(
+                    server,
+                    thread_id,
+                    prompt,
+                    bool(tools),
+                    deadline,
+                    reasoning_effort=self.reasoning_effort,
+                )
         except CodexTimeout as error:
             if not turn_requested:
                 # Safe for the shared retry loop: no model turn was sent.

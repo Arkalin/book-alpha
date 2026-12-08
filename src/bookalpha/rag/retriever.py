@@ -49,6 +49,14 @@ class HybridRetriever:
         stat = path.stat()
         return _cached_index(path, stat.st_ino, stat.st_mtime_ns)
 
+    def chunk_libraries(self) -> dict[str, LibraryType]:
+        """Restore attribution from the archives identified by the run's persisted pin."""
+        return {
+            chunk.chunk_id: library
+            for library, path in self._archives().items()
+            for chunk in self._library(path).chunks
+        }
+
     def search(
         self,
         query: str,
@@ -142,6 +150,7 @@ class HybridRetriever:
             raise KeyError(chunk_id)
         i = db.positions[chunk_id]
         center = db.chunks[i]
+        source_positions = getattr(db, "source_positions", ())
 
         def neighbors(step: int) -> list[ChunkMetadata]:
             found = []
@@ -152,6 +161,10 @@ class HybridRetriever:
                 other = db.chunks[j]
                 if _chapter_key(other) != _chapter_key(center):
                     break
+                if source_positions:
+                    source, ordinal = source_positions[i]
+                    if source_positions[j] != (source, ordinal + distance * step):
+                        break
                 found.append(display(other))
             return found if step > 0 else list(reversed(found))
 

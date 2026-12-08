@@ -11,7 +11,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import TypeVar
 
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter
 
 from bookalpha.schemas import (
     ChapterCoverage,
@@ -28,6 +28,8 @@ from bookalpha.schemas import (
 
 _ModelT = TypeVar("_ModelT", bound=BaseModel)
 _ChapterKey = tuple[LibraryType, str, str]
+_LIBRARIES = TypeAdapter(dict[str, LibraryType])
+_LIBRARY_FILE = "chunk_library_map.json"
 _SYMPTOM_LABELS = re.compile(
     r"\b(?:" + "|".join(re.escape(symptom.value) for symptom in DecaySymptom) + r")\b",
     re.IGNORECASE,
@@ -39,6 +41,28 @@ def _validated_json(record: BaseModel, *, indent: int | None = None) -> str:
     payload = record.model_dump_json(indent=indent, warnings=False)
     type(record).model_validate_json(payload)
     return payload
+
+
+def load_chunk_libraries(run_dir: Path) -> dict[str, LibraryType]:
+    try:
+        return _LIBRARIES.validate_json((run_dir / _LIBRARY_FILE).read_bytes())
+    except FileNotFoundError:
+        return {}
+
+
+def save_chunk_libraries(run_dir: Path, libraries: dict[str, LibraryType]) -> None:
+    destination = run_dir / _LIBRARY_FILE
+    temporary = None
+    try:
+        with NamedTemporaryFile(dir=run_dir, delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(_LIBRARIES.dump_json(libraries))
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(destination)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def _append_jsonl(path: Path, record: BaseModel) -> None:
@@ -223,6 +247,7 @@ def aggregate_chapter_coverage(
     nodes: Sequence[EvolutionNode],
     *,
     chunk_library_map: Mapping[str, LibraryType] | None = None,
+    authoritative_libraries: bool = False,
     updated_at: datetime | None = None,
 ) -> ChapterCoverage:
     """Count each distinct chapter once per node, including unlabelled chapters."""
@@ -233,6 +258,10 @@ def aggregate_chapter_coverage(
         for claim in node.source_claim:
             library_type = libraries.get(claim.chunk_id)
             if library_type is None:
+                if authoritative_libraries:
+                    # A claim not found in the pinned release has no verified library.
+                    continue
+                # Compatibility for old, unpinned synthetic and exported runs.
                 library_type = (
                     LibraryType.REMEDIATION
                     if claim.chunk_id.startswith("remedy")

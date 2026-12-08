@@ -464,6 +464,21 @@ def test_aggregate_chapter_coverage_deduplicates_claims_and_resolves_libraries()
     assert started <= fallback.updated_at <= datetime.now(UTC)
 
 
+def test_persisted_library_map_rebuilds_coverage_without_id_heuristics(tmp_path) -> None:
+    remedy = LibraryType.REMEDIATION
+    id_ = "cfe13eff53f6f3727f955337-1"
+    node = _node("restored", 1, NodeStatus.ACCEPTED, [(id_, "Methods"), ("remedy-unknown", "Gap")])
+    assert memory.load_chunk_libraries(tmp_path) == {}
+    memory.save_chunk_libraries(tmp_path, {id_: remedy})
+    coverage = memory.aggregate_chapter_coverage(
+        "run",
+        [node],
+        chunk_library_map=memory.load_chunk_libraries(tmp_path),
+        authoritative_libraries=True,
+    )
+    assert _coverage_rows(coverage) == [(remedy, "Notes", "Methods", 1, 1, 1.0)]
+
+
 def test_coverage_hint_reports_counts_and_caps_chapters() -> None:
     coverage = ChapterCoverage(exp_id="run")
     assert memory.format_chapter_coverage_hint(coverage) == "暂无章节探索记录"

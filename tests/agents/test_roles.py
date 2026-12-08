@@ -283,6 +283,24 @@ def test_rag_tools_pass_arguments_and_record_unique_citations(
     assert citations == ["existing-citation", idea.citation, remedy.chunk_id]
 
 
+def test_cards_only_tools_enforce_arguments_and_surface_model_service_failure():
+    from bookalpha.utils.llm import LLMInvocationError, ToolArgumentError, _run_tool
+
+    cfg = load_experiment_config(ROOT / "configs/codex-oauth-astra-xhigh.yaml")
+    service = Mock(side_effect=TimeoutError("internal endpoint"))
+    services = EvolutionServices(retrieval=cfg.rag.retrieval, search_alpha_ideas=service)
+    ideas = build_researcher_tools(cfg.evolution, services)[0]
+    assert ideas.parameters["properties"]["view"]["enum"] == ["mechanism_card"]
+    assert ideas.parameters["properties"]["top_k"]["maximum"] == cfg.rag.retrieval.top_k
+    for arguments in ({"view": "raw_chunk"}, {"top_k": 6}, {"top_k": True}, {"top_k": 0}):
+        with pytest.raises(ToolArgumentError):
+            ideas.handler({"query": "synthetic", **arguments})
+    service.assert_not_called()
+    with pytest.raises(LLMInvocationError, match="Retrieval service failed"):
+        _run_tool(ideas, ideas.name, '{"query":"synthetic","top_k":3}')
+    service.assert_called_once()
+
+
 @pytest.mark.parametrize(
     ("idea_enabled", "remediation_enabled", "diagnosis_enabled", "expected"),
     [

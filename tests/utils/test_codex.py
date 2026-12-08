@@ -103,9 +103,9 @@ def _prepare(state, **options):
     (state / "fixture.json").write_text(json.dumps(options))
 
 
-def _role(on_usage=None):
+def _role(on_usage=None, overlay="codex-oauth.yaml"):
     pytest.importorskip("tenacity")
-    config = load_experiment_config(REPO / "configs" / "codex-oauth.yaml")
+    config = load_experiment_config(REPO / "configs" / overlay)
     return create_llm_client(config.llm, role="researcher", on_usage=on_usage)
 
 
@@ -137,6 +137,11 @@ def test_codex_text_structured_retry_and_usage(codex_state):
     )
     records = (codex_state / "profile" / "rpc.jsonl").read_text()
     assert "Correct the previous response" in records
+    assert all(
+        "effort" not in req["params"]
+        for req in map(json.loads, records.splitlines())
+        if req["method"] == "turn/start"
+    )
 
 
 def test_codex_retrieval_is_app_owned_and_bounded(codex_state):
@@ -144,6 +149,7 @@ def test_codex_retrieval_is_app_owned_and_bounded(codex_state):
         codex_state,
         turns=[
             {
+                "effort": "xhigh",
                 "text": json.dumps(
                     {
                         "type": "tool",
@@ -151,9 +157,9 @@ def test_codex_retrieval_is_app_owned_and_bounded(codex_state):
                         "name": "lookup",
                         "arguments_json": '{"query":"test"}',
                     }
-                )
+                ),
             },
-            {"text": '{"label": "after retrieval"}'},
+            {"text": '{"label": "after retrieval"}', "effort": "xhigh"},
         ],
     )
     called = []
@@ -162,7 +168,7 @@ def test_codex_retrieval_is_app_owned_and_bounded(codex_state):
         called.append(args)
         return {"answer": "fixture only"}
 
-    result = _role().complete_structured(
+    result = _role(overlay="codex-oauth-astra-xhigh.yaml").complete_structured(
         system_prompt="system",
         user_prompt="prompt",
         response_model=Output,
@@ -180,6 +186,17 @@ def test_codex_retrieval_is_app_owned_and_bounded(codex_state):
     assert "outputSchema" not in turns[1]
     assert "fixture only" in turns[1]["input"][0]["text"]
     assert "Tool calls are exhausted" in turns[1]["input"][0]["text"]
+    assert [turn["effort"] for turn in turns] == ["xhigh", "xhigh"]
+
+
+def test_codex_rejects_unsupported_effort_before_starting_a_turn(codex_state):
+    _prepare(codex_state, efforts=["low"])
+    with pytest.raises(CodexError, match="does not support reasoning effort xhigh"):
+        _role(overlay="codex-oauth-astra-xhigh.yaml").complete_text(
+            system_prompt="system", user_prompt="synthetic only"
+        )
+    assert _requests(codex_state).count("model/list") == 2
+    assert "thread/start" not in _requests(codex_state)
 
 
 def test_codex_unauthenticated_fails_without_model_request(codex_state, monkeypatch):
@@ -224,7 +241,7 @@ def test_codex_does_not_retry_an_in_flight_turn_after_timeout(codex_state):
     pytest.importorskip("tenacity")
     _prepare(codex_state, turns=[{"stall": True}])
     config = load_experiment_config(
-        REPO / "configs" / "codex-oauth.yaml",
+        REPO / "configs" / "codex-oauth-astra-xhigh.yaml",
         {"llm.roles.researcher.timeout_seconds": 1, "llm.roles.researcher.max_retries": 2},
     )
     client = create_llm_client(config.llm, role="researcher")

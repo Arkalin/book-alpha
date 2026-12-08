@@ -1,0 +1,26 @@
+# Copy outside the repository. Replace all example values before running.
+# A preview has no current pointer and must use separate index directories.
+schema_version: 1
+release: preview
+expected_sources:
+  - relpath: synthetic-example.pdf
+    sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+    parser: poppler  # epub, poppler, or vision_ocr
+    language: en-US  # zh-Hans,en-US for bilingual Vision recognition
+    coverage_policy:
+      # For EPUB, units are retained spine sections; for PDF, physical pages.
+      expected_units: 100
+      min_content_chars: 40
+      min_parsed_fraction: 0.8
+      min_searchable_fraction: 0.2
+      min_searchable_cards: 1
+      require_terciles: true
+      except_units:
+        1: "Reviewed title page, no mechanism text"
+alpha_annotation_mode: local_rules_v1
+remediation:
+  mode: certified_archive
+  bundle_dir: /private/example/certified-remediation
+  expected_archive_sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+cache_dir: /private/example/bookalpha-cache
+# For a strict release, add acceptance as documented in docs/rag-planned-build.md.

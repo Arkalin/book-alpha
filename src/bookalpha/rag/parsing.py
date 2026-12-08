@@ -12,6 +12,8 @@ from tempfile import TemporaryDirectory
 
 from bookalpha.config import ChunkingConfig
 
+from .pdf import load_poppler, load_vision_ocr
+
 PAGE = re.compile(r"^<!--\s*page\s*[:=]?\s*(\d+)\s*-->$", re.I)
 TOKEN = re.compile(r"[\u3400-\u9fff]|[a-zA-Z0-9_]+|[^\s]")
 HEADING = re.compile(r"^(#{1,6})\s+(.+)")
@@ -29,8 +31,23 @@ BLOCK = re.compile(
 )
 
 
-def parse_book_pdf(source_path: str | Path, *, backend: str = "docling") -> str:
+def parse_book_pdf(
+    source_path: str | Path,
+    *,
+    backend: str = "docling",
+    cache_dir: Path | None = None,
+    languages: str = "en-US",
+) -> str:
     path = Path(source_path)
+    if backend == "poppler":
+        return load_poppler(path).markdown()
+    if backend == "vision_ocr":
+        if cache_dir is None:
+            raise ValueError("Vision OCR requires a private cache directory (use a build plan)")
+        parsed = load_vision_ocr(path, cache_dir=cache_dir, languages=languages)
+        if parsed.failed_pages:
+            raise ValueError(f"OCR failed on physical pages {sorted(parsed.failed_pages)}")
+        return parsed.markdown()
     if backend == "docling":
         from docling.datamodel.base_models import InputFormat  # type: ignore[import-untyped,import-not-found]
         from docling.datamodel.pipeline_options import PdfPipelineOptions  # type: ignore[import-untyped,import-not-found]
