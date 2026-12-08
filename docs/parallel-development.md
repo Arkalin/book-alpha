@@ -21,7 +21,7 @@ python -m bookalpha.testing.demo --runs-dir runs --exp-id demo
 | M3 | `sandbox/`、`diagnostics/` | 用 `testing.market` 和 `testing.factors` 中的合法、前视示例验证沙箱及诊断；不依赖 Qlib |
 | M4 | `agents/`、`utils/`、`run_evolution.py` | 用替身走通检索、沙箱、诊断、决策和记忆；图运行时另装 `agents` |
 | M5 | `backend/`、`frontend/` | 直接读示例树、曲线及 SSE 帧；装 `.[dev,backend]` 运行 `tests/contracts/test_web.py` |
-| M6 | `run_ablations.py`、`export_report.py`、报告模板 | 用示例验证预算、入池率、原创度、分段指标和导出；绘图另装 `report` |
+| M6 | `run_ablations.py`、`export_report.py`、报告模板 | [运行实验与导出报告](m6-experiments.md)，用示例验证预算、入池率、原创度与分段指标 |
 
 表中的 Python 包在 `src/bookalpha/` 下，脚本在 `scripts/` 下。每个模块维护自己的 `tests/<模块名>/`，共用测试只验证交接条件。真实数据、书籍、索引、密钥、实验和导出结果留在本地。
 
