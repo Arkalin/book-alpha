@@ -156,7 +156,7 @@ class FactorEvaluator:
         notes = [
             "Market regimes use CSI300 closes and panel turnover amount."
             if "csi300_close" in df and df.csi300_close.notna().all()
-            else "CSI300 data unavailable or incomplete; uncovered splits use a causal panel proxy.",
+            else "Unavailable CSI300 data: uncovered splits use a causal panel proxy.",
             "Cost returns are daily-rebalanced t+1-open diagnostic estimates, "
             "not Qlib fills or T+1 guarantees.",
         ]
