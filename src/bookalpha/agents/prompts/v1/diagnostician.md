@@ -24,5 +24,5 @@
 - `base_node_id` 填 Keep-or-Revert 选定的修正基准节点 ID，使用字符串。
 - `attribution_summary` 用字符串概括可见证据、失效归因及决策依据。
 - `derivation_type` 可取 `proxy_adaptation`、`cross_synthesis`、`structural_twist` 或 `first_principles`。
-- `source_claim` 填实际引用的 `SourceClaim` 对象数组。每项包含 `chunk_id`、`book`、`page`（大于等于 1 的整数）、`summary` 和 `chapter`（未知时为 `null`）。没有引用时返回 `[]`。
+- `source_claim` 填实际引用的 `SourceClaim` 对象数组。每项包含 `chunk_id`、`book`、`page`（大于等于 1 的整数）、`summary` 和 `chapter`（未知时为 `null`）。从检索结果原样复制出处字段。除 `first_principles` 外，`REFINE` 必须提供至少一条引文；没有引用的原创修正用 `first_principles` 和 `[]`。
 - 当 `decision == "REFINE"` 时，`creative_extension` 必须填写 `RevisionExtension` 对象，包括 `target_symptoms`（有证据支持的 `DecaySymptom` 值数组）、`structural_changes`（相对基准节点的结构改动和理由，字符串）、`formula_latex`（修正后的 LaTeX 公式字符串）。其余决策可填 `null`。

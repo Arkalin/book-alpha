@@ -244,6 +244,16 @@ def _format_chapter_context(chunk_id: str, context: ChapterContext) -> str:
     return "\n\n".join(parts)
 
 
+def _reject_citation(feedback: str, suggestion: str) -> CriticReview:
+    return CriticReview(
+        decision=CriticDecision.REJECT,
+        reject_reason_category=RejectReasonCategory.CITATION_HALLUCINATION,
+        grounding_feedback=feedback,
+        extension_feedback="Layer 2 was skipped after citation validation failed.",
+        actionable_suggestions=[suggestion],
+    )
+
+
 def run_critic(
     *,
     client: RoleLLMClient,
@@ -267,6 +277,13 @@ def run_critic(
         reason = "no_rag" if no_rag else "first_principles"
         parts.append(f"Layer 1 skipped ({reason}). Perform Layer 2 only.")
     else:
+        if not proposal.source_claim and (
+            isinstance(proposal, HypothesisSpec) or proposal.decision == AgentDecision.REFINE
+        ):
+            return _reject_citation(
+                f"{proposal.derivation_type.value} requires at least one source_claim.",
+                "Cite a verifiable source, or use first_principles if the mechanism is original.",
+            )
         parts.append("Perform both layers. Use the prefetched source excerpts for Layer 1.")
         for claim in proposal.source_claim:
             try:
@@ -276,18 +293,28 @@ def run_critic(
                 if context is None or not context.center_chunk.text.strip():
                     raise ValueError("No source text was returned")
             except (LookupError, ValueError, FileNotFoundError) as exc:
-                return CriticReview(
-                    decision=CriticDecision.REJECT,
-                    reject_reason_category=RejectReasonCategory.CITATION_HALLUCINATION,
-                    grounding_feedback=f"Cannot resolve citation {claim.chunk_id!r}. {exc}",
-                    extension_feedback="Layer 2 was skipped after citation lookup failed.",
-                    actionable_suggestions=[
-                        f"Replace {claim.chunk_id!r} with a verifiable source, or remove the claim "
-                        "if the mechanism is derived from first principles."
-                    ],
+                return _reject_citation(
+                    f"Cannot resolve citation {claim.chunk_id!r}. {exc}",
+                    f"Replace {claim.chunk_id!r} with a verifiable source, or remove the claim "
+                    "if the mechanism is derived from first principles.",
                 )
+            center = context.center_chunk
+            for field in ("chunk_id", "book", "chapter", "page"):
+                cited, indexed = getattr(claim, field), getattr(center, field)
+                if getattr(context, field) != indexed:
+                    return _reject_citation(
+                        f"Citation {claim.chunk_id!r} returned inconsistent {field} metadata.",
+                        "Retrieve the source again and cite the original chunk metadata.",
+                    )
+                # The schema permits an unknown chapter; other fields must identify the source.
+                if cited != indexed and not (field == "chapter" and cited is None):
+                    return _reject_citation(
+                        f"Citation {claim.chunk_id!r} has {field}={cited!r}; "
+                        f"the indexed source has {indexed!r}.",
+                        "Copy the chunk ID, book, chapter, and page directly from the source.",
+                    )
             if chunk_library_map is not None:
-                chunk_library_map[claim.chunk_id] = context.center_chunk.library_type
+                chunk_library_map[claim.chunk_id] = center.library_type
             parts.append(_format_chapter_context(claim.chunk_id, context))
 
     review = client.complete_structured(

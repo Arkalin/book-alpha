@@ -421,6 +421,69 @@ def test_critic_intercepts_unresolvable_citation(
     assert result.actionable_suggestions
 
 
+@pytest.mark.parametrize(
+    ("field", "invalid"),
+    [
+        ("chunk_id", "unrelated-chunk"),
+        ("book", "Different Book"),
+        ("chapter", "Different Chapter"),
+        ("page", 40000),
+    ],
+)
+@pytest.mark.parametrize("target", ["claim", "context"])
+def test_critic_rejects_mismatched_source_metadata(
+    client: Mock,
+    hypothesis: HypothesisSpec,
+    sample_chunk_metadata: ChunkMetadata,
+    field: str,
+    invalid: str | int,
+    target: str,
+) -> None:
+    claim = hypothesis.source_claim[0]
+    context = _chapter_context(sample_chunk_metadata)
+    if target == "claim":
+        claim = claim.model_copy(update={field: invalid})
+    else:
+        context = context.model_copy(update={field: invalid})
+    lookup = Mock(return_value=context)
+    libraries: dict[str, LibraryType] = {}
+
+    result = run_critic(
+        client=client,
+        config=_config(),
+        services=EvolutionServices(get_chapter_context=lookup),
+        proposal=hypothesis.model_copy(update={"source_claim": [claim]}),
+        chunk_library_map=libraries,
+    )
+
+    lookup.assert_called_once_with(claim.chunk_id, window=1, include_raw_formula=True)
+    client.complete_structured.assert_not_called()
+    assert result.decision == CriticDecision.REJECT
+    assert result.reject_reason_category == RejectReasonCategory.CITATION_HALLUCINATION
+    assert claim.chunk_id in result.grounding_feedback
+    assert field in result.grounding_feedback
+    assert libraries == {}
+
+
+def test_critic_rejects_source_derived_refinement_without_citations(
+    client: Mock, revision: RevisionPlan
+) -> None:
+    lookup = Mock()
+
+    result = run_critic(
+        client=client,
+        config=_config(),
+        services=EvolutionServices(get_chapter_context=lookup),
+        proposal=revision.model_copy(update={"source_claim": []}),
+    )
+
+    lookup.assert_not_called()
+    client.complete_structured.assert_not_called()
+    assert result.decision == CriticDecision.REJECT
+    assert result.reject_reason_category == RejectReasonCategory.CITATION_HALLUCINATION
+    assert "source_claim" in result.grounding_feedback
+
+
 def test_critic_propagates_unimplemented_lookup(client: Mock, hypothesis: HypothesisSpec) -> None:
     lookup = Mock(side_effect=NotImplementedError("RAG not implemented"))
     with pytest.raises(NotImplementedError, match="RAG not implemented"):
