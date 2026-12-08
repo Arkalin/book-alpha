@@ -122,7 +122,11 @@ def analyze_nodes(
                 if isinstance(ext, CreativeExtension)
                 else ext.structural_changes,
                 "formula": ext.formula_latex,
-                "sources": ", ".join(s.chunk_id for s in n.source_claim) or None,
+                "sources": "; ".join(
+                    f"{s.book}, p. {s.page} [{s.chunk_id}]" for s in n.source_claim
+                )
+                or None,
+                "rag_citations": "; ".join(n.rag_citations) or None,
                 "valid_rank_ic": n.diagnosis.valid.rank_ic if n.diagnosis else None,
             }
         )

@@ -34,6 +34,10 @@ def test_preview_bundle(tmp_path):
     assert derivations["structural_twist"]["accepted"] == "1"
     assert all(not r["rank_ic"] for r in rows("performance") if r["split"] == "test")
     assert all(r["test_present"] == "False" for r in rows("coverage"))
+    scaled = next(row for row in rows("cases") if row["node"] == "scaled")
+    assert scaled["sources"] == "Synthetic Notes, p. 1 [idea-1]"
+    assert scaled["rag_citations"] == "Synthetic Notes, p. 1; Synthetic Methods, p. 2"
+    assert "Synthetic Methods, p. 2" in (out / "slides.md").read_text()
     assert "Temporary price pressure" in (out / "slides.md").read_text()
     assert "MOCK PREVIEW" in (out / "tables.tex").read_text()
     assert main([*args, "--mock-only"]) == 1

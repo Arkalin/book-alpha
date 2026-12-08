@@ -26,10 +26,72 @@ def markdown(value: object) -> str:
 
 def latex(value: object) -> str:
     escapes = {"\\": r"\textbackslash{}", "~": r"\textasciitilde{}", "^": r"\textasciicircum{}"}
-    return "".join(
-        escapes.get(c, "\\" + c if c in "&%$#_{}" else c)
-        for c in " ".join(display(value).splitlines())
+
+    def escape_word(word: str) -> str:
+        return "".join(escapes.get(c, "\\" + c if c in "&%$#_{}" else c) for c in word)
+
+    # Long identifiers and literal formulas need legal break points in narrow cells.
+    words = display(value).split()
+    return " ".join(
+        r"\allowbreak{}".join(escape_word(word[i : i + 8]) for i in range(0, len(word), 8))
+        if len(word) > 10
+        else escape_word(word)
+        for word in words
     )
+
+
+def latex_tables(title: str, rows: list[Row]) -> list[str]:
+    """Repeat the record identity in each narrow, independently paginated panel."""
+    identifiers = [
+        k
+        for k in (
+            "run",
+            "universe",
+            "synthesis",
+            "split",
+            "period",
+            "node",
+            "window",
+            "type",
+            "reason",
+        )
+        if k in rows[0]
+    ]
+    fields = [key for key in rows[0] if key not in identifiers]
+    panels = [(title, fields)]
+    if title in {"Performance", "Producer subperiods"}:
+        boundary = fields.index("annual_return")
+        panels = [
+            (f"{title} - prediction", fields[:boundary]),
+            (f"{title} - trading", fields[boundary:]),
+        ]
+    elif title == "Cases":
+        panels = [
+            ("Case lineage", ["parent", "base", "status", "valid_rank_ic"]),
+            ("Case mechanism and formula", ["mechanism_or_revision", "formula"]),
+            ("Case evidence", ["sources", "rag_citations"]),
+        ]
+    lines = []
+    for heading, metrics in panels:
+        lines.append(r"\subsection*{" + latex(heading) + "}")
+        for offset in range(0, len(metrics), 3):
+            keys = metrics[offset : offset + 3]
+            ncols = 1 + len(keys)
+            col = (
+                r">{\raggedright\arraybackslash}p{\dimexpr\linewidth/"
+                + str(ncols)
+                + r"-2\tabcolsep\relax}"
+            )
+            header = (
+                " & ".join([" / ".join(identifiers), *(latex(k.replace("_", " ")) for k in keys)])
+                + r" \\ \hline"
+            )
+            lines.extend([r"\begin{longtable}{" + col * ncols + "}", header, r"\endhead"])
+            for row in rows:
+                identity = " / ".join(latex(row[key]) for key in identifiers)
+                lines.append(" & ".join([identity, *(latex(row[key]) for key in keys)]) + r" \\")
+            lines.append(r"\end{longtable}")
+    return lines
 
 
 def md_table(rows: list[Row]) -> str:
@@ -107,21 +169,13 @@ def render(out: Path, analysis: Analysis, scope: str, plot: bool, pptx: bool) ->
             ]
         ),
     ]
-    tex = [r"\section*{" + latex(scope) + "}"]
+    tex = [r"% Required packages: array, longtable", r"\section*{" + latex(scope) + "}"]
     for title, rows in analysis.tables.items():
         if not rows:
             continue
         keys = list(rows[0])
         sections.extend([f"## {title}", md_table(rows)])
-        tex.extend(
-            [
-                r"\subsection*{" + latex(title) + "}",
-                r"\begin{tabular}{" + "l" * len(keys) + "}",
-                " & ".join(map(latex, keys)) + r" \\ \hline",
-            ]
-        )
-        tex.extend(" & ".join(latex(row[k]) for k in keys) + r" \\" for row in rows)
-        tex.append(r"\end{tabular}")
+        tex.extend(latex_tables(title, rows))
         with (out / (title.lower().replace(" ", "-") + ".csv")).open(
             "w", encoding="utf-8", newline=""
         ) as stream:
@@ -153,6 +207,8 @@ def render(out: Path, analysis: Analysis, scope: str, plot: bool, pptx: bool) ->
                 [
                     f"## {markdown(exp)} · {markdown(case['node'])}",
                     markdown(case["mechanism_or_revision"]),
+                    f"Original sources: {markdown(case['sources'])}",
+                    f"Retrieved citations: {markdown(case['rag_citations'])}",
                     f"Status {markdown(case['status'])}. Valid RankIC "
                     f"{markdown(case['valid_rank_ic'])}.",
                 ]
