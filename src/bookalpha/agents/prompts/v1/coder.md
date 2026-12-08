@@ -15,6 +15,7 @@
 
 ### 时序算子（`TS_OPERATORS`）
 
+- `ts_trading_day_index(s: pd.Series) -> pd.Series`
 - `ts_delay(s: pd.Series, d: int) -> pd.Series`
 - `ts_delta(s: pd.Series, d: int) -> pd.Series`
 - `ts_mean(s: pd.Series, window: int) -> pd.Series`
@@ -39,9 +40,11 @@
 - `cs_rank(s: pd.Series) -> pd.Series`
 - `cs_zscore(s: pd.Series) -> pd.Series`
 - `cs_demean(s: pd.Series) -> pd.Series`
+- `cs_median(s: pd.Series) -> pd.Series`
 - `cs_weighted_mean(s: pd.Series, weight: pd.Series) -> pd.Series`
 - `cs_winsorize_mad(s: pd.Series, n: float = 3.0) -> pd.Series`
 - `cs_group_demean(s: pd.Series, industry: pd.Series) -> pd.Series`
+- `cs_group_median(s: pd.Series, group: pd.Series) -> pd.Series`
 - `cs_group_weighted_mean(s: pd.Series, industry: pd.Series, weight: pd.Series) -> pd.Series`
 - `cs_group_rank(s: pd.Series, industry: pd.Series) -> pd.Series`
 - `cs_neutralize(s: pd.Series, industry: pd.Series, log_mcap: pd.Series, extra_exposures: pd.DataFrame | Sequence[pd.Series] | None = None) -> pd.Series`
@@ -53,6 +56,7 @@
 - 用 `== != < <= > >=` 逐元素比较，给比较式加括号后用 `& | ~` 合并。限价标志可能是 `pd.NA`；用 `((df["is_limit_up"] == 0) & ...).fillna(False)` 判断可交易，不能先把原标志的未知值当成 0。用 `.where/.mask` 保留行轴；直接返回与输入同索引同顺序的实数 `pd.Series`，不用数值数组、布尔序列、标量或 DataFrame。
 - 用 `cs_*` 做同日截面统计。对受审的同日同行业有效人数，用真实日期键与当行行业（见下例 `groupby([day, g]).transform("count")`），先将不合格行掩为缺失。禁止全样本归约或用变形日期键代替真实日期。
 - 跨日只用同证券因果延迟或尾窗：窗口为正整数，延迟非负，参数用字面整数或简单常量算式。按证券已有的观测行计数，不是交易所日历，也不跳过停牌行。普通尾窗要求完整有限观测；嵌套的预热会累加（延迟加 d，窗口加 window−1）。配对和权重必须同轴，权重为非负数值序列，中性化第三参为对数市值。
+- 需要判断上条观测是否为相邻市场交易日时，使用 `ts_delta(ts_trading_day_index(v), 1) == 1`。`ts_trading_day_index` 只按输入面板实际出现的日期编号，不补齐整日缺失。用 `cs_median` / `cs_group_median` 求同日 / 同日同行业有限值的中位数；先将不合格观测掩为缺失，再计算中位数。绝不要写 `raise NotImplementedError`、`.ngroup()`、`.cat` 或 `pd.factorize`。
 - 用局部变量和向量运算，不用 `df[[...]]`、`df[mask]`、`loc`、`iloc`、`sort_index`、`reindex`、`unstack`、`dropna`、`eq`、`np.full`、`for`、`while`、字典推导式（`DictComp`）、`len(df)` 或位置切片。无法用受审原语忠实实现的公式，不能私自用另一种时钟或掩码冒充。
 
 ## 完整范例：同行业两段价差反转

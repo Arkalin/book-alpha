@@ -64,6 +64,9 @@ def test_approved_programs(code):
         'np.load("bad",allow_pickle=True)',
         'np.ctypeslib.load_library("bad",".")',
         'pd.eval("bad")',
+        'df.close.groupby(level="datetime").ngroup()',
+        "df.industry.cat.codes",
+        "pd.factorize(df.index.get_level_values('datetime'))",
         "np.mean(df.close)",
         'open("bad")',
         '__import__("os")',
@@ -92,6 +95,7 @@ def test_forbidden_capabilities(expression):
         'def compute_factor(df=open("bad")):\n    return df.close',
         "def compute_factor(df):\n    f=df.close.mean\n    return f()",
         "def compute_factor(df):\n    while True:\n        pass",
+        'def compute_factor(df):\n    raise NotImplementedError("Missing panel operators")',
         "def compute_factor(df):\n    df.close=1\n    return df.close",
         "def compute_factor(df):\n    return compute_factor(df)",
         'def hidden(x):\n    return open("bad")\n' + SPREAD,
@@ -122,6 +126,27 @@ def test_metrics_and_history():
     assert _analyze(parent)[1] == 2
     assert not check_factor_ast("#" + "x" * 65536).passed
     assert not check_factor_ast("def compute_factor(:").passed
+
+
+@pytest.mark.parametrize(
+    ("expression", "history"),
+    [
+        ("ts_trading_day_index(df.close)", 0),
+        ("ts_trading_day_index(s=df.close)", 0),
+        ("df.close.where(ts_delta(ts_trading_day_index(df.close), 1) == 1)", 1),
+        ("cs_median(ts_delta(df.close, 3)) + cs_group_median(df.close, df.industry)", 3),
+    ],
+)
+def test_panel_clock_and_median_history(expression, history):
+    code = (
+        "from bookalpha.sandbox.quant_ops import ts_trading_day_index, ts_delta, "
+        "cs_median, cs_group_median\n"
+        "def compute_factor(df):\n"
+        f"    return {expression}"
+    )
+    report, inferred = _analyze(code)
+    assert report.passed, report.violations
+    assert inferred == history
 
 
 @pytest.mark.parametrize(

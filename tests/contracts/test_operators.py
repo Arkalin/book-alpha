@@ -5,6 +5,7 @@ from inspect import Parameter, signature
 import pytest
 
 TS_OPERATOR_NAMES = (
+    "ts_trading_day_index",
     "ts_delay",
     "ts_delta",
     "ts_mean",
@@ -29,9 +30,11 @@ CS_OPERATOR_NAMES = (
     "cs_rank",
     "cs_zscore",
     "cs_demean",
+    "cs_median",
     "cs_weighted_mean",
     "cs_winsorize_mad",
     "cs_group_demean",
+    "cs_group_median",
     "cs_group_weighted_mean",
     "cs_group_rank",
     "cs_neutralize",
@@ -58,13 +61,16 @@ def test_quant_operator_is_exported(name: str) -> None:
 @pytest.mark.parametrize(
     ("name", "parameter_names", "defaults"),
     [
+        ("ts_trading_day_index", ("s",), {}),
         ("ts_delay", ("s", "d"), {}),
         ("ts_delta", ("s", "d"), {}),
         ("ts_beta", ("y", "x", "window"), {}),
         ("frac_diff", ("s", "d", "window"), {}),
+        ("cs_median", ("s",), {}),
         ("cs_weighted_mean", ("s", "weight"), {}),
         ("cs_winsorize_mad", ("s", "n"), {"n": 3.0}),
         ("cs_group_demean", ("s", "industry"), {}),
+        ("cs_group_median", ("s", "group"), {}),
         ("cs_group_weighted_mean", ("s", "industry", "weight"), {}),
         ("cs_group_rank", ("s", "industry"), {}),
         (

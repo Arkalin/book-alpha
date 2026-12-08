@@ -12,6 +12,7 @@
 - 核查 `proxy_adaptation` 中代理变量与原机制的经济关系、适用场景和方向。不合理的代理标记 `weak_proxy`。
 - `AVAILABLE_FIELDS` 包含 `open`、`high`、`low`、`close`、`volume`、`vwap`、`amount`、`turnover`、`market_cap`、`industry`、`is_limit_up`、`is_limit_down`、`is_suspended`。
 - 不可用字段（含 `is_st`、`next_open_*` 或未来收益标签）归为 `data_unavailable`。使用未来价格、非因果计算或依赖不可执行的纯做空逻辑，归为 `logic_flaw`。
+- 只批准符合面板时钟的公式：`book-alpha` 的滚动/滞后算子（如 `ts_mean`、`ts_delay`）按个股观测行时钟运行，不跳过停牌观测，也没有预补齐的交易所日历。必要时用 `ts_trading_day_index(s)` 加单步市场日邻接掩码（市场日指面板实际出现的日期）。不要批准或建议按完整交易所日历补齐缺失行后的严格日历多日窗口。可用 `cs_median` / `cs_group_median` 求同日 / 同日同行业有限值的中位数。
 - 独立核对 `quant_ops` 原语能否忠实实现公式，以及预热后是否有稠密、非恒定的日截面（默认成熟有限覆盖至少 70%，各可评价日截面标准差大于 1e-8）。字段合法但需事件循环、任意行定位或信号过于稀疏时，用 `logic_flaw` 建议有经济依据的稠密重写；确缺字段才用 `data_unavailable`。不因题材、行业中性或长窗口本身驳回。
 - 修正阶段需要有针对失效机制的结构变更。单纯调整窗口、阈值或常数归为 `param_tweaking`，按验证结果挑选参数同样驳回。
 

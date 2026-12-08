@@ -100,6 +100,46 @@ def test_cross_sections():
     assert q.cs_winsorize_mad(s * 0 + 1).equals(s * 0 + 1)
 
 
+def test_cross_sectional_medians_broadcast_only_finite_peers():
+    dates = pd.date_range("2020-01-01", periods=3)
+    index = pd.MultiIndex.from_product([dates, list("ABCDEF")], names=["datetime", "instrument"])
+    values = pd.Series(
+        [1, 9, np.nan, 4, 101, np.inf, 2, -np.inf, 4, np.nan, 100, 0] + [np.nan] * 6,
+        dtype="Float32",
+        index=index,
+        name="signal",
+    )
+    group = pd.Series(pd.Categorical(["X", "X", "X", "Y", None, "Z"] * 3), index=index)
+    expected = pd.Series([6.5] * 6 + [3.0] * 6 + [np.nan] * 6, index=index, name=values.name)
+    expected_group = pd.Series(
+        [5, 5, 5, 4, np.nan, np.nan, 3, 3, 3, np.nan, np.nan, 0] + [np.nan] * 6,
+        dtype=float,
+        index=index,
+        name=values.name,
+    )
+    pd.testing.assert_series_equal(q.cs_median(values), expected, check_exact=True)
+    pd.testing.assert_series_equal(
+        q.cs_group_median(values, group), expected_group, check_exact=True
+    )
+    pd.testing.assert_series_equal(q.cs_median(values.iloc[:0]), expected.iloc[:0])
+    pd.testing.assert_series_equal(
+        q.cs_group_median(values.iloc[:0], group.iloc[:0]), expected_group.iloc[:0]
+    )
+    with pytest.raises(ValueError, match="Misaligned"):
+        q.cs_group_median(values, group.iloc[1:])
+    with pytest.raises(ValueError, match="real numeric"):
+        q.cs_median(group)
+
+
+def test_cross_sectional_medians_do_not_overflow_on_finite_peers():
+    large = np.finfo(float).max
+    small = np.finfo(float).smallest_subnormal
+    values = panel([large, -large, small], [large, -large, small])
+    group = pd.Series("X", index=values.index)
+    pd.testing.assert_series_equal(q.cs_median(values), values, check_exact=True)
+    pd.testing.assert_series_equal(q.cs_group_median(values, group), values, check_exact=True)
+
+
 def test_weights_and_regression():
     s = panel([1, 2], [3, 6])
     w = pd.Series([1.0, 3.0] * 2, index=s.index)
@@ -131,6 +171,8 @@ def test_every_temporal_operator_is_prefix_invariant(name):
             return fn(values, values * 2 + 1, 3)
         if name == "frac_diff":
             return fn(values, 0.4, 3)
+        if name == "ts_trading_day_index":
+            return fn(values)
         return fn(values, 2 if name in ("ts_delay", "ts_delta") else 3)
 
     original = call(s)
@@ -139,6 +181,38 @@ def test_every_temporal_operator_is_prefix_invariant(name):
     changed = s.copy()
     changed.iloc[10:] *= 100
     assert np.allclose(call(changed).loc[prefix.index], original.loc[prefix.index], equal_nan=True)
+
+
+def test_trading_day_index_uses_only_observed_dates_and_is_exactly_prefix_invariant():
+    dates = pd.to_datetime(["2020-01-03", "2020-01-06", "2020-01-07", "2020-01-09"])
+    index = pd.MultiIndex.from_product([dates, ["A", "B"]], names=["datetime", "instrument"])
+    values = pd.Series(range(len(index)), index=index, name="signal").drop(
+        [(dates[1], "A"), (dates[2], "A"), (dates[2], "B")]
+    )
+    expected = pd.Series([0.0, 0.0, 1.0, 2.0, 2.0], index=values.index, name=values.name)
+    ordinals = q.ts_trading_day_index(values)
+    pd.testing.assert_series_equal(ordinals, expected, check_exact=True)
+    assert (q.ts_delta(ordinals, 1) == 1).tolist() == [False, False, True, False, True]
+    pd.testing.assert_series_equal(q.ts_trading_day_index(values.iloc[:0]), expected.iloc[:0])
+    flags = pd.Series([True, pd.NA, False, True, False], index=values.index, dtype="boolean")
+    observed_days = values.index.get_level_values("datetime")
+    for cut in observed_days.unique()[:-1]:
+        past = observed_days <= cut
+        pd.testing.assert_series_equal(
+            q.ts_trading_day_index(values.loc[past]), expected.loc[past], check_exact=True
+        )
+        changed = values.where(past, -100)
+        pd.testing.assert_series_equal(
+            q.ts_trading_day_index(changed).loc[past], expected.loc[past], check_exact=True
+        )
+        changed_flags = flags.where(past, ~flags)
+        pd.testing.assert_series_equal(
+            q.ts_trading_day_index(changed_flags).loc[past],
+            expected.loc[past].rename(None),
+            check_exact=True,
+        )
+    with pytest.raises(ValueError, match="ascending"):
+        q.ts_trading_day_index(values.iloc[::-1])
 
 
 def test_five_observed_rows_are_not_five_non_suspended_sessions():

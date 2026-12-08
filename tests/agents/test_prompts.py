@@ -111,6 +111,13 @@ def test_coder_prompt_example_and_observation_clock() -> None:
             "while",
             "DictComp",
             "len(df)",
+            "ts_delta(ts_trading_day_index(v), 1) == 1",
+            "cs_median",
+            "cs_group_median",
+            "raise NotImplementedError",
+            ".ngroup()",
+            ".cat",
+            "pd.factorize",
         ),
     )
 
@@ -123,6 +130,17 @@ def test_proposal_roles_screen_for_implementable_daily_signals(role: str) -> Non
         assert "保留原书的主体、频率、条件和限定词" in prompt
     if role == "critic":
         assert "用 `logic_flaw` 建议" in prompt and "确缺字段才用 `data_unavailable`" in prompt
+
+
+@pytest.mark.parametrize("role", ["researcher", "critic", "diagnostician"])
+def test_proposal_roles_use_the_same_observation_clock(role: str) -> None:
+    prompt = get_role_prompt(role)
+    _assert_identifiers(
+        prompt, ("ts_delay", "ts_mean", "ts_trading_day_index(s)", "cs_median", "cs_group_median")
+    )
+    assert "个股观测行时钟" in prompt and "单步市场日邻接掩码" in prompt
+    assert "市场日指面板实际出现的日期" in prompt
+    assert "不要" in prompt and "按完整交易所日历补齐缺失行后的严格日历多日窗口" in prompt
 
 
 def test_researcher_prompt_matches_hypothesis_schema() -> None:

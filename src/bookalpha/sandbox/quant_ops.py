@@ -16,6 +16,7 @@ import pandas as pd
 from scipy import stats
 
 TS_OPERATORS: Final[tuple[str, ...]] = (
+    "ts_trading_day_index",
     "ts_delay",
     "ts_delta",
     "ts_mean",
@@ -40,9 +41,11 @@ CS_OPERATORS: Final[tuple[str, ...]] = (
     "cs_rank",
     "cs_zscore",
     "cs_demean",
+    "cs_median",
     "cs_weighted_mean",
     "cs_winsorize_mad",
     "cs_group_demean",
+    "cs_group_median",
     "cs_group_weighted_mean",
     "cs_group_rank",
     "cs_neutralize",
@@ -54,8 +57,10 @@ __all__ = [
     "TS_OPERATORS",
     "cs_demean",
     "cs_group_demean",
+    "cs_group_median",
     "cs_group_rank",
     "cs_group_weighted_mean",
+    "cs_median",
     "cs_neutralize",
     "cs_rank",
     "cs_resid",
@@ -79,6 +84,7 @@ __all__ = [
     "ts_rank",
     "ts_skew",
     "ts_std",
+    "ts_trading_day_index",
     "ts_zscore",
 ]
 
@@ -133,6 +139,14 @@ def _apply(s: pd.Series, window: int, fn: Callable[[np.ndarray], float]) -> pd.S
     return values.groupby(level="instrument").transform(
         lambda x: x.rolling(window, min_periods=window).apply(fn, raw=True)
     )
+
+
+def ts_trading_day_index(s: pd.Series) -> pd.Series:
+    """Broadcast the zero-based ordinal of each observed panel date, ignoring values."""
+    _index(s)
+    days = s.index.get_level_values("datetime")
+    # First occurrences are chronological, so appending later dates cannot renumber the prefix.
+    return pd.Series(days.unique().get_indexer(days), index=s.index, name=s.name, dtype=float)
 
 
 def ts_delay(s: pd.Series, d: int) -> pd.Series:
@@ -289,6 +303,22 @@ def cs_demean(s: pd.Series) -> pd.Series:
     return values - values.groupby(level="datetime").transform("mean")
 
 
+def _median(values: pd.Series, keys: list[pd.Index | pd.Series]) -> pd.Series:
+    result = values.groupby(keys, dropna=True, observed=True).transform("median")
+    overflow = np.isinf(result)
+    if overflow.any():
+        # Pandas can add the two central values before halving an even-sized group.
+        halved = (values * 0.5).groupby(keys, dropna=True, observed=True).transform("median")
+        result = result.mask(overflow, halved * 2)
+    return result
+
+
+def cs_median(s: pd.Series) -> pd.Series:
+    """Broadcast the median of finite values to all rows on the same date."""
+    values = _numeric(s)
+    return _median(values, [values.index.get_level_values("datetime")])
+
+
 def _weighted(s: pd.Series, weight: pd.Series, industry: pd.Series | None = None) -> pd.Series:
     values, weights = _numeric(s), _numeric(weight)
     _aligned(values, weights)
@@ -327,6 +357,13 @@ def cs_group_demean(s: pd.Series, industry: pd.Series) -> pd.Series:
     return values - values.groupby([values.index.get_level_values("datetime"), industry]).transform(
         "mean"
     )
+
+
+def cs_group_median(s: pd.Series, group: pd.Series) -> pd.Series:
+    """Broadcast the finite median within the same date and group; missing keys stay NaN."""
+    values = _numeric(s)
+    _aligned(values, group)
+    return _median(values, [values.index.get_level_values("datetime"), group])
 
 
 def cs_group_weighted_mean(s: pd.Series, industry: pd.Series, weight: pd.Series) -> pd.Series:

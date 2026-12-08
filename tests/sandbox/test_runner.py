@@ -288,6 +288,52 @@ def test_coder_peer_example_passes_real_sandbox(peer_panel, config):
     assert np.isnan(signal.loc[(dates[3], "S02")])
 
 
+def test_adjacent_market_returns_with_peer_medians_pass_real_sandbox(peer_panel, config):
+    dates = peer_panel.index.get_level_values("datetime").unique()
+    instruments = peer_panel.index.get_level_values("instrument").unique()
+    peer_panel["close"] = 100 + np.repeat(np.arange(len(dates)), len(instruments)) * np.tile(
+        np.arange(1, 1 + len(instruments)), len(dates)
+    )
+    peer_panel = peer_panel.drop((dates[3], "S03"))
+    peer_panel.loc[(dates[3], "S02"), "close"] = np.nan
+    peer_panel.loc[(dates[3], "S04"), "industry"] = "singleton"
+    code = (
+        "from bookalpha.sandbox.quant_ops import (\n"
+        "    cs_group_median, cs_median, ts_delay, ts_delta, ts_trading_day_index\n"
+        ")\n"
+        "def compute_factor(df):\n"
+        "    v = df.close\n"
+        "    adjacent = ts_delta(ts_trading_day_index(v), 1) == 1\n"
+        "    ok = ((df.is_limit_up == 0) & ~df.is_suspended).fillna(False)\n"
+        "    ret = (v / ts_delay(v, 1) - 1).where(adjacent & ok)\n"
+        "    return ret - cs_median(ret) - cs_group_median(ret, df.industry)\n"
+    )
+    signal, report = runner.execute_factor_in_sandbox(code, peer_panel, config=config)
+    assert report.passed, report.model_dump()
+    assert report.ast_metrics.passed and report.health_check.passed
+    assert report.dynamic_check.truncation_passed and report.dynamic_check.perturbation_passed
+    assert report.dynamic_check.max_abs_diff == 0
+    assert report.health_check.inf_count == 0
+
+    expected = pd.Series(np.nan, index=peer_panel.index)
+    for previous, day in zip(dates[:-1], dates[1:], strict=True):
+        current = peer_panel.xs(day)
+        previous_close = peer_panel.xs(previous).close.reindex(current.index)
+        ret = (current.close / previous_close - 1).where(current.is_limit_up.eq(False))
+        for _, rows in current.groupby("industry"):
+            peers = ret.loc[rows.index]
+            expected.loc[pd.IndexSlice[day, rows.index]] = (
+                peers - ret.median() - peers.median()
+            ).to_numpy()
+    pd.testing.assert_series_equal(signal, expected, check_exact=True)
+    assert np.isnan(signal.loc[(dates[1], "S00")])  # Unknown limit flag.
+    assert np.isnan(signal.loc[(dates[2], "S01")])  # Missing group key.
+    assert np.isnan(signal.loc[(dates[4], "S02")])  # Missing previous close.
+    assert np.isnan(signal.loc[(dates[4], "S03")])  # Previous observed row skips a market date.
+    assert np.isfinite(signal.loc[(dates[5], "S03")])
+    assert np.isfinite(signal.loc[(dates[3], "S04")])  # Singleton industry.
+
+
 def _peer_output(df, min_peers=5):
     groups = df.close.groupby(["datetime", df.industry])
     return (df.close - groups.transform("mean")).where(groups.transform("count") >= min_peers)

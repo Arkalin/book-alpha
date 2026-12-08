@@ -408,7 +408,8 @@ class _Policy:
                 node, "Scalar math coercion of panel data is forbidden; use numpy or quant_ops"
             )
         if module == "bookalpha.sandbox.quant_ops":
-            if name in TS_OPERATORS:
+            # The panel date ordinal has no delay/window argument or extra warmup.
+            if name in TS_OPERATORS and name != "ts_trading_day_index":
                 param = "d" if name in {"ts_delay", "ts_delta"} else "window"
                 position = (
                     1

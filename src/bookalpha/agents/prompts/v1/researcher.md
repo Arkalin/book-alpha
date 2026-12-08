@@ -14,6 +14,7 @@
 
 - `AVAILABLE_FIELDS` 包含 `open`、`high`、`low`、`close`、`volume`、`vwap`、`amount`、`turnover`、`market_cap`、`industry`、`is_limit_up`、`is_limit_down`、`is_suspended`。
 - 仅使用白名单中的字段以及当日或更早已知的信息。禁止使用辅助字段 `is_st`、`next_open_*`（`next_open_limit_up`、`next_open_limit_down`、`next_open_suspended`）和未来收益。
+- `book-alpha` 的滚动/滞后算子（如 `ts_mean`、`ts_delay`）按个股观测行时钟运行，不跳过停牌观测，也没有预补齐的交易所日历。公式必须以观测行为基准，必要时用 `ts_trading_day_index(s)` 加单步市场日邻接掩码（市场日指面板实际出现的日期）。不要要求按完整交易所日历补齐缺失行后的严格日历多日窗口。可用 `cs_median` / `cs_group_median` 求同日 / 同日同行业有限值的中位数。
 - 提出公式前核对 13 列及 `quant_ops` 的因果尾窗、同日截面和向量掩码能否忠实实现；不可依赖事件循环、任意行定位或未来决定样本。在现有 `formula_latex` 与 `expected_failure_modes` 中交代原语分解、观测时钟、预热、缺失与非事件的区别、成熟覆盖和日截面差异。避免只在复牌首日、一字板解锁日等极少数事件上有值的信号：成熟有限覆盖默认至少 70%，每个可评价日期的截面标准差必须大于 1e-8，非事件硬填零不能满足方差要求。
 - `FactorFamily` 可取 `reversal`、`momentum`、`volatility`、`liquidity`、`volume_price`、`higher_moment`、`structure`、`risk_control`。
 - `DerivationType` 可取 `replication`、`proxy_adaptation`、`cross_synthesis`、`structural_twist`、`first_principles`。如实标注派生方式。禁止一比一照搬公开公式或只改名、微调参数。源于已有公式的方案必须说明实质性的结构适配。
