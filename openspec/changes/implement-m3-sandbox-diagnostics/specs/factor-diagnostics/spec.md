@@ -15,7 +15,7 @@ The evaluator SHALL require aligned numeric signals, labels and comparison facto
 - **THEN** evaluation raises an explicit isolation error before computing any metric
 
 #### Scenario: Boundary labels are nonempty but unsafe
-- **WHEN** a supplied horizon label remains populated within the final `h+1` observations of a split
+- **WHEN** a supplied horizon label remains populated within the final `h+1` exchange sessions of a split
 - **THEN** those labels are excluded even if their values were supplied by the caller
 
 #### Scenario: Invalid upstream result

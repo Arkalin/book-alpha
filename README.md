@@ -88,10 +88,10 @@ book-alpha/
 
 ## 环境配置
 
-> **并行开发入口**：[模块分工、共享契约和 Mock 替换指南](docs/parallel-development.md)。安装开发依赖后即可离线运行，无需配置 API、Qlib、书籍或真实行情。[示例实验](tests/fixtures/runs/demo/)只含合成数据。
+> [设计对照与验证边界](docs/integration-review.md)记录 M1–M6 的交接方式。只看离线示例不需要 API、Qlib、书籍或真实行情；[示例实验](tests/fixtures/runs/demo/)只含合成数据。开发时可参考[模块分工与替身指南](docs/parallel-development.md)。
 
 - **Python**：仅支持 3.11.x
-- **Node.js**：18+（仅运行 `frontend/` 看板时需要）
+- **Node.js**：22.18+（看板与其测试）
 - **硬件要求**：普通笔记本 CPU 即可完成回测与实验（LLM、Embedding、Rerank 均通过 OpenAI 兼容 API 调用；PDF 公式解析可使用 MinerU 云端 API 或离线预处理后共享 Markdown）
 
 ```bash
@@ -113,8 +113,9 @@ cp .env.example .env
 #   EMBED_API_KEY=...
 #   RERANK_API_KEY=...
 
-# 4. M5 初始化 frontend/package.json 后再安装前端依赖
-cd frontend && npm install && cd ..
+# 4. 运行真实研究链路和 Web API 所需的可选依赖
+pip install -e ".[dev,all]"          # 解析本地 PDF 可另装 .[parse]
+npm ci --prefix frontend
 ```
 
 ---
@@ -133,7 +134,7 @@ cd frontend && npm install && cd ..
 - **推荐来源**：Qlib 社区更新数据包（如 `chenditc/investment_data`）配合 `Baostock / AkShare / Tushare` 补齐行业与市值。
 
 ```bash
-python scripts/prepare_data.py --config configs/base.yaml
+python scripts/prepare_data.py --config configs/base.yaml --evolution-only
 ```
 
 ### 2. RAG 书籍与论文语料清单
@@ -154,13 +155,13 @@ python scripts/prepare_data.py --config configs/base.yaml
 python scripts/ingest_books.py --config configs/rag.yaml
 ```
 
-> **最小冒烟复现提示（便于助教快速验收）**：无需收集全部版权书籍，仅放入 1 篇公开 arXiv 论文（如 *101 Formulaic Alphas*）即可按 `ingest_books.py → run_evolution.py --budget 3` 在数分钟内验证完整端到端流程。
+> **无需密钥的研究链路验收**：装好 `.[dev,all]` 后运行 `python -m pytest tests/integration`。该测试使用合成行情和脚本化模型响应，实际经过 Qlib、LangGraph、子进程沙箱和诊断；不创建 Test provider。真实 RAG 实验另需自备合法语料、市场数据以及模型端点。
 
 ---
 
 ## 运行顺序与复现指令
 
-> 以下 CLI 指令待对应脚本实现完成后可直接执行。
+> 以下为正式运行顺序。[数据准备](docs/m1-data.md)、[回测口径](docs/m1-backtest.md)和[矩阵终评手册](docs/m6-experiments.md)列出输入条件与恢复方法。
 
 ```bash
 # 1. 运行核心单元测试（防未来函数 AST/截断测试、沙箱超时、Test 时间锁）
@@ -170,17 +171,18 @@ pytest tests/
 python scripts/run_evolution.py --config configs/ablations/full.yaml --budget 9 --exp-id smoke_test
 
 # 3. 运行 4 组等预算消融实验（默认每组评估预算 B=50，支持 --resume 断点续跑）
-python scripts/run_ablations.py --budget 50
+python scripts/run_ablations.py --runs-dir runs/matrix-01 --budget 50
 
 # 4. 冻结所有参数后，一次性在封存 Test 集与 CSI500 上执行最终评估
-python scripts/evaluate_test.py --runs-dir runs/ --universes csi300 csi500
+python scripts/run_ablations.py --runs-dir runs/matrix-01 --budget 50 --evaluate-frozen
 
 # 5. 导出论文/汇报用 Markdown 表格与图表
-python scripts/export_report.py --runs-dir runs/ --out-dir reports/
+python scripts/export_report.py --runs-dir runs/matrix-01 --out-dir reports/matrix-01 --figures
 
 # 6. 启动 Web 看板（离线回放 + 单因子 SSE 实时演示）
-uvicorn backend.app.main:app --reload --port 8000
-cd frontend && npm run dev
+BOOKALPHA_RUNS_DIR=runs/matrix-01 uvicorn backend.app.main:app --port 8000
+# 在另一终端执行；只做离线回放时 API 的目录可改为 tests/fixtures/runs
+npm --prefix frontend run dev
 ```
 
 ---
