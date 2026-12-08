@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -14,6 +15,11 @@ pytest.importorskip("sse_starlette")
 from backend.app.main import create_app  # noqa: E402
 
 from bookalpha.config import load_experiment_config, save_config_snapshot  # noqa: E402
+from bookalpha.rag.index import (  # noqa: E402
+    RUN_INDEX_VERSION_FILE,
+    IndexLayout,
+    save_run_index_version,
+)
 from bookalpha.rag.retriever import HybridRetriever  # noqa: E402
 from bookalpha.schemas import (  # noqa: E402
     BacktestSummary,
@@ -207,6 +213,10 @@ def test_rag_chunk_endpoint_verified_and_unavailable(repo_root: Path) -> None:
             assert body["has_formula"] is True
             assert "VWAP_t" in body["raw_text"]
 
+            scoped = await client.get("/api/rag/chunks/idea-1?exp_id=demo")
+            assert scoped.status_code == 200
+            assert scoped.json() == body
+
             bad = await client.get("/api/rag/chunks/.invalid")
             assert bad.status_code == 400
 
@@ -224,27 +234,42 @@ def test_rag_chunk_endpoint_verified_and_unavailable(repo_root: Path) -> None:
     asyncio.run(run())
 
 
-def test_rag_chunk_uses_each_experiments_snapshot(
+def test_rag_chunk_uses_each_experiments_snapshotted_index(
     repo_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    for exp_id in ("first", "second"):
+    versions = {"first": "1" * 32, "second": "2" * 32}
+    for exp_id, version in versions.items():
         run_dir = tmp_path / exp_id
         run_dir.mkdir()
         manifest = RunManifest(
-            exp_id=exp_id, ablation_name="full", is_mock=False,
-            status="completed", budget=1, evaluated=1,
+            exp_id=exp_id,
+            ablation_name="full",
+            is_mock=False,
+            status="completed",
+            budget=1,
+            evaluated=1,
         )
         (run_dir / "manifest.json").write_text(manifest.model_dump_json(), encoding="utf-8")
         cfg = load_experiment_config(
             repo_root / "configs" / "ablations" / "full.yaml",
-            {"rag.libraries.alpha_idea_index_dir": str(run_dir / "index")},
+            {
+                "rag.libraries.alpha_idea_index_dir": str(run_dir / "ideas"),
+                "rag.libraries.remediation_index_dir": str(run_dir / "methods"),
+            },
         )
         save_config_snapshot(cfg, run_dir / "config_snapshot.yaml")
+        layout = IndexLayout(cfg.rag)
+        for path in layout.archives(version).values():
+            path.parent.mkdir(parents=True)
+            path.write_text(f"Excerpt {exp_id}", encoding="ascii")
+        layout.pointer.write_text("f" * 32, encoding="ascii")
+        save_run_index_version(run_dir, version)
 
-    def get_context(self: HybridRetriever, chunk_id: str) -> ChapterContext:
+    def load_index(self: HybridRetriever, path: Path) -> SimpleNamespace:
         exp_id = Path(self.config.libraries.alpha_idea_index_dir).parent.name
+        assert path.parent.name == versions[exp_id]
         center = ChunkMetadata(
-            chunk_id=chunk_id,
+            chunk_id="shared",
             library_type=LibraryType.ALPHA_IDEA,
             book=f"Book {exp_id}",
             chapter="One",
@@ -252,17 +277,11 @@ def test_rag_chunk_uses_each_experiments_snapshot(
             factor_family=FactorFamily.REVERSAL,
             transferability=Transferability.DIRECT,
             mechanism_summary="Test mechanism.",
-            text=f"Excerpt {exp_id}",
+            text=path.read_text(encoding="ascii"),
         )
-        return ChapterContext(
-            chunk_id=chunk_id,
-            book=center.book,
-            chapter=center.chapter,
-            page=center.page,
-            center_chunk=center,
-        )
+        return SimpleNamespace(positions={center.chunk_id: 0}, chunks=[center])
 
-    monkeypatch.setattr(HybridRetriever, "get_context", get_context)
+    monkeypatch.setattr(HybridRetriever, "_library", load_index)
     app = create_app(runs_dir=tmp_path)
 
     async def run() -> None:
@@ -275,9 +294,30 @@ def test_rag_chunk_uses_each_experiments_snapshot(
             assert (await client.get("/api/rag/chunks/shared?exp_id=missing")).status_code == 404
             assert (await client.get("/api/rag/chunks/shared?exp_id=..")).status_code == 400
 
+            (tmp_path / "second" / RUN_INDEX_VERSION_FILE).unlink()
+            res = await client.get("/api/rag/chunks/shared?exp_id=second")
+            assert res.status_code == 200
+            assert not res.json()["available"]
+            assert "did not record a RAG index version" in res.json()["unavailable_reason"]
+
             (tmp_path / "first" / "config_snapshot.yaml").unlink()
             res = await client.get("/api/rag/chunks/shared?exp_id=first")
             assert res.status_code == 200
             assert not res.json()["available"]
+
+    asyncio.run(run())
+
+
+def test_mock_rag_chunk_without_index_does_not_claim_original_text(repo_root: Path) -> None:
+    app = create_app(runs_dir=_fixture_runs_dir(repo_root))
+
+    async def run() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            res = await client.get("/api/rag/chunks/idea-1?exp_id=demo")
+            assert res.status_code == 200
+            assert res.json()["available"] is False
+            assert res.json()["raw_text"] is None
+            assert "did not record a RAG index version" in res.json()["unavailable_reason"]
 
     asyncio.run(run())

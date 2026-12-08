@@ -8,6 +8,7 @@ import os
 import re
 from collections.abc import Iterator
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import numpy as np
@@ -16,6 +17,44 @@ from bookalpha.config import LLMConfig, ModelEndpointConfig, RAGConfig
 from bookalpha.schemas import ChunkMetadata, KnowledgeCard, LibraryType
 
 from . import providers
+
+RUN_INDEX_VERSION_FILE = "rag_index_version.json"
+
+
+def _validate_version(version: object, source: Path) -> str:
+    if not isinstance(version, str) or not re.fullmatch(r"[0-9a-f]{32}", version):
+        raise ValueError(f"Invalid index version in {source}")
+    return version
+
+
+def load_run_index_version(run_dir: Path) -> str | None:
+    """Read an experiment's immutable index version, or None for older artifacts."""
+    path = run_dir / RUN_INDEX_VERSION_FILE
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except ValueError as exc:
+        raise ValueError(f"Invalid index version metadata in {path}") from exc
+    if not isinstance(document, dict) or document.keys() != {"version"}:
+        raise ValueError(f"Invalid index version metadata in {path}")
+    return _validate_version(document["version"], path)
+
+
+def save_run_index_version(run_dir: Path, version: str) -> None:
+    path = run_dir / RUN_INDEX_VERSION_FILE
+    payload = json.dumps({"version": _validate_version(version, path)}) + "\n"
+    pending = None
+    try:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=run_dir, delete=False) as stream:
+            pending = Path(stream.name)
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(pending, path)
+    finally:
+        if pending is not None:
+            pending.unlink(missing_ok=True)
 
 
 class IndexLayout:
@@ -38,17 +77,22 @@ class IndexLayout:
         self.pointer = ideas / f"current-{pair}"
 
     def archives(self, version: str) -> dict[LibraryType, Path]:
-        if not re.fullmatch(r"[0-9a-f]{32}", version):
-            raise ValueError(f"Invalid index version in {self.pointer}")
+        _validate_version(version, self.pointer)
         return {
             lib: directory / "versions" / version / "hybrid.zip"
             for lib, directory in self.directories.items()
         }
 
-    def published(self) -> dict[LibraryType, Path]:
+    def published_version(self) -> str | None:
         try:
             version = self.pointer.read_text(encoding="ascii").strip()
         except FileNotFoundError:
+            return None
+        return _validate_version(version, self.pointer)
+
+    def published(self) -> dict[LibraryType, Path]:
+        version = self.published_version()
+        if version is None:
             # Indexes built before versioned publication remain readable during migration.
             return {lib: directory / "hybrid.zip" for lib, directory in self.directories.items()}
         return self.archives(version)

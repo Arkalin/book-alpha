@@ -61,7 +61,7 @@ def test_with_real_search(monkeypatch, tmp_path):
     demo.build_demo(tmp_path)
 ```
 
-M4 创建实验服务时，把已解析的配置传入同一个检索器。这样两个搜索工具和原文回查共用本次实验的索引目录，嵌入与精排使用快照中的模型设置。独立脚本仍可直接调用 `bookalpha.rag.tools` 中的三个函数。
+M4 创建实验服务时，把已解析的配置传入同一个检索器。嵌入与精排使用快照中的模型设置。启用 RAG 的正式实验把双库的索引版本记录在 `runs/<exp_id>/rag_index_version.json`；搜索、原文回查和恢复都使用同一版。重建可以发布新索引，但保留旧实验引用的 `versions/<version>/hybrid.zip`。未记录版本的老实验仍可回放已有产物，无法保证原版原文，也不能继续消耗预算；用 `ingest_books.py` 建立版本化索引后启动新实验。禁用 RAG 和注入替身不需要索引。独立脚本仍可直接调用 `bookalpha.rag.tools` 读取当前索引。
 
 ```python
 from bookalpha.agents.services import EvolutionServices

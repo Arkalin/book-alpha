@@ -13,6 +13,7 @@ import yaml
 from pydantic import BaseModel, ValidationError
 
 from bookalpha.config import ExperimentConfig, load_experiment_config
+from bookalpha.rag.index import RUN_INDEX_VERSION_FILE, load_run_index_version
 from bookalpha.schemas import (
     BacktestSummary,
     ChapterCoverage,
@@ -128,6 +129,13 @@ class RunStore:
         except (ValueError, OSError, yaml.YAMLError) as exc:
             raise ArtifactCorruptError(f"Failed to parse {path.name}: {exc}") from exc
 
+    def get_rag_index_version(self, exp_id: str) -> str | None:
+        directory = self._resolve_experiment_dir(exp_id)
+        try:
+            return load_run_index_version(directory)
+        except (ValueError, OSError) as exc:
+            raise ArtifactCorruptError(f"Failed to read {RUN_INDEX_VERSION_FILE}: {exc}") from exc
+
     def get_nodes(self, exp_id: str) -> list[EvolutionNode]:
         exp_dir = self._resolve_experiment_dir(exp_id)
         return _read_jsonl_models(exp_dir / "evolution_tree.jsonl", EvolutionNode)
@@ -154,8 +162,7 @@ class RunStore:
         if not backtest_dir.is_dir():
             return []
         return [
-            _read_json_model(path, BacktestSummary)
-            for path in sorted(backtest_dir.glob("*.json"))
+            _read_json_model(path, BacktestSummary) for path in sorted(backtest_dir.glob("*.json"))
         ]
 
     def get_coverage(self, exp_id: str) -> ChapterCoverage:

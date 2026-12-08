@@ -17,7 +17,9 @@ from bookalpha.rag import (
     search_alpha_ideas,
     search_remediation,
 )
+from bookalpha.rag.index import RUN_INDEX_VERSION_FILE, IndexLayout, load_run_index_version
 from bookalpha.rag.parsing import passages
+from bookalpha.rag.retriever import HybridRetriever
 from bookalpha.schemas import LibraryType
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -162,6 +164,10 @@ def test_public_cli_build_and_react_search(corpus, monkeypatch):
     with pytest.raises(KeyError):
         get_chapter_context("unknown")
 
+    old_version = IndexLayout(cfg).published_version()
+    assert old_version is not None
+    pinned = HybridRetriever(cfg, index_version=old_version)
+
     # Failed rebuilds must leave both previous archives queryable.
     idea.write_text("# direct replacement\nNew source.")
 
@@ -179,6 +185,19 @@ def test_public_cli_build_and_react_search(corpus, monkeypatch):
     assert search_remediation([], "cost") == []
     with pytest.raises(KeyError):
         get_chapter_context(results[0].chunk_id)
+    assert pinned.search_alpha_ideas("压力") == results
+    assert pinned.get_context(results[0].chunk_id).center_chunk.text
+    assert pinned.get_context(fix.chunk_id).chapter == fix.chapter
+
+
+@pytest.mark.parametrize(
+    "payload",
+    ["{", "null", '{"version": 42}', '{"version": "../archive"}', '{"unexpected": true}'],
+)
+def test_invalid_run_rag_version_is_not_treated_as_a_legacy_run(tmp_path, payload):
+    (tmp_path / RUN_INDEX_VERSION_FILE).write_text(payload, encoding="ascii")
+    with pytest.raises(ValueError, match="Invalid index version"):
+        load_run_index_version(tmp_path)
 
 
 @pytest.mark.parametrize("route", ["embeddings", "rerank"])

@@ -195,13 +195,23 @@ def create_app(
         if not _SAFE_CHUNK_ID.fullmatch(chunk_id):
             raise HTTPException(status_code=400, detail=f"Invalid chunk_id: {chunk_id!r}")
         try:
-            snapshot = store.get_config_snapshot(exp_id) if exp_id is not None else None
             if chunk_resolver is not None:
+                if exp_id is not None:
+                    store.get_manifest(exp_id)
                 context = chunk_resolver(chunk_id)
-            elif snapshot is not None:
-                context = HybridRetriever(snapshot.rag, snapshot.llm).get_context(chunk_id)
-            else:
+            elif exp_id is None:
                 context = _default_chunk_resolver(chunk_id)
+            else:
+                version = store.get_rag_index_version(exp_id)
+                if version is None:
+                    raise LookupError(
+                        "This experiment did not record a RAG index version. "
+                        "Its original excerpt cannot be verified."
+                    )
+                snapshot = store.get_config_snapshot(exp_id)
+                context = HybridRetriever(
+                    snapshot.rag, snapshot.llm, index_version=version
+                ).get_context(chunk_id)
         except InvalidIdentifierError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except ExperimentNotFoundError as exc:
@@ -209,7 +219,12 @@ def create_app(
         except ArtifactCorruptError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except (
-            NotImplementedError, ImportError, OSError, BadZipFile, LookupError, ValueError
+            NotImplementedError,
+            ImportError,
+            OSError,
+            BadZipFile,
+            LookupError,
+            ValueError,
         ) as exc:
             unavailable = RagChunkResponse(
                 chunk_id=chunk_id,

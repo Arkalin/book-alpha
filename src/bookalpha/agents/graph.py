@@ -1110,6 +1110,34 @@ def _run_evolution_loop(
         )
 
 
+def _resolve_run_services(
+    config: ExperimentConfig,
+    run_dir: Path,
+    services: EvolutionServices | None,
+    *,
+    resume: bool,
+) -> tuple[EvolutionServices, str | None]:
+    if services is not None:
+        return services, None
+    if not (config.evolution.use_idea_rag or config.evolution.use_remediation_rag):
+        return default_evolution_services(config), None
+
+    from bookalpha.rag.index import IndexLayout, load_run_index_version
+
+    if resume:
+        version = load_run_index_version(run_dir)
+        if version is None:
+            raise ValueError(
+                "Cannot resume: this run did not record its RAG index version. "
+                "Start a new experiment to use a versioned index."
+            )
+    else:
+        version = IndexLayout(config.rag).published_version()
+        if version is None:
+            raise FileNotFoundError("No versioned RAG indexes. Run scripts/ingest_books.py first.")
+    return default_evolution_services(config, index_version=version), version
+
+
 def _run_locked_evolution_loop(
     config: ExperimentConfig,
     *,
@@ -1131,7 +1159,9 @@ def _run_locked_evolution_loop(
     elif run_dir.exists():
         raise FileExistsError(f"Run directory already exists: {run_dir}")
 
-    resolved_services = services or default_evolution_services(config)
+    resolved_services, index_version = _resolve_run_services(
+        config, run_dir, services, resume=resume
+    )
     ctx = _load_runtime_context(
         config, resolved_services, exp_id=exp_id, run_dir=run_dir, on_event=on_event
     )
@@ -1140,6 +1170,10 @@ def _run_locked_evolution_loop(
     consecutive_non_evaluated = 0
     if manifest is None:
         run_dir.mkdir(parents=True, exist_ok=False)
+        if index_version is not None:
+            from bookalpha.rag.index import save_run_index_version
+
+            save_run_index_version(run_dir, index_version)
     else:
         events = _restore_run_progress(ctx, manifest)
         _rebuild_accepted_pool(ctx)

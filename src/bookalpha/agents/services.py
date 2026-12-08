@@ -208,7 +208,9 @@ class EvolutionServices:
     load_diagnostic_context: Callable[[BaseConfig, pd.DataFrame], pd.DataFrame] | None = None
 
 
-def default_evolution_services(config: ExperimentConfig | None = None) -> EvolutionServices:
+def default_evolution_services(
+    config: ExperimentConfig | None = None, *, index_version: str | None = None
+) -> EvolutionServices:
     if config is None or not (
         config.evolution.use_idea_rag or config.evolution.use_remediation_rag
     ):
@@ -216,7 +218,7 @@ def default_evolution_services(config: ExperimentConfig | None = None) -> Evolut
 
     from bookalpha.rag.retriever import HybridRetriever
 
-    tools = HybridRetriever(config.rag, config.llm)
+    tools = HybridRetriever(config.rag, config.llm, index_version=index_version)
     return EvolutionServices(
         search_alpha_ideas=tools.search_alpha_ideas,
         search_remediation=tools.search_remediation,

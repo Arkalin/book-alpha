@@ -25,6 +25,7 @@ from bookalpha.agents.state import (
 from bookalpha.config import ExperimentConfig, LLMConfig, load_experiment_config
 from bookalpha.data import loader
 from bookalpha.diagnostics import engine
+from bookalpha.rag.index import RUN_INDEX_VERSION_FILE, IndexLayout, load_run_index_version
 from bookalpha.rag.retriever import HybridRetriever
 from bookalpha.sandbox import runner
 from bookalpha.schemas import (
@@ -60,6 +61,8 @@ pytest.importorskip("langgraph.graph")
 ROOT = Path(__file__).resolve().parents[2]
 ROLES = ("researcher", "critic", "coder", "diagnostician")
 EXP_ID = "experiment"
+OLD_INDEX_VERSION = "1" * 32
+NEW_INDEX_VERSION = "2" * 32
 Reply = HypothesisSpec | CriticReview | RevisionPlan | str | BaseException
 Evaluation = tuple[float, bool, Literal[1, -1]]
 
@@ -141,7 +144,12 @@ class OfflineRun:
     def config(self, ablation: str = "full", *, budget: int = 2) -> ExperimentConfig:
         return load_experiment_config(
             ROOT / "configs" / "ablations" / f"{ablation}.yaml",
-            {"base.paths.runs_dir": str(self.runs_dir), "evolution.budget": budget},
+            {
+                "base.paths.runs_dir": str(self.runs_dir),
+                "evolution.budget": budget,
+                "rag.libraries.alpha_idea_index_dir": str(self.runs_dir.parent / "ideas"),
+                "rag.libraries.remediation_index_dir": str(self.runs_dir.parent / "remediation"),
+            },
         )
 
     def script(
@@ -167,6 +175,16 @@ class OfflineRun:
     def role_calls(self, role: str) -> Mock:
         client = self.clients[role]
         return cast(Mock, client.complete_text if role == "coder" else client.complete_structured)
+
+
+def _publish_offline_index(config: ExperimentConfig, version: str) -> IndexLayout:
+    layout = IndexLayout(config.rag)
+    # The role tools are injected below; only the publication layout is needed.
+    for path in layout.archives(version).values():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    layout.pointer.write_text(version, encoding="ascii")
+    return layout
 
 
 @pytest.fixture
@@ -255,6 +273,7 @@ def offline(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> OfflineRun:
     monkeypatch.setattr(HybridRetriever, "search_remediation", run.remediation_search)
     monkeypatch.setattr(HybridRetriever, "get_chapter_context", run.chapter_lookup)
     monkeypatch.setattr(llm, "create_llm_client", run.client_factory)
+    _publish_offline_index(run.config(), OLD_INDEX_VERSION)
     return run
 
 
@@ -417,7 +436,9 @@ def test_live_demo_completes_one_seed_with_the_requested_topic(offline: OfflineR
     run_dir = graph.run_single_seed_demo(config, exp_id=EXP_ID, topic="opening liquidity")
     manifest = memory.load_manifest(run_dir)
     assert (manifest.status, manifest.evaluated, manifest.ablation_name) == (
-        "completed", 1, "live_demo"
+        "completed",
+        1,
+        "live_demo",
     )
     assert config.evolution.ablation_name != manifest.ablation_name
     calls = offline.role_calls("researcher")
@@ -467,10 +488,11 @@ def test_budget_counts_only_evaluated_nodes(offline: OfflineRun) -> None:
 
 @pytest.mark.parametrize("exp_id", ["", " \t", ".", "..", "../escape", "a/b", "a\\b", "abc\0def"])
 def test_invalid_exp_id_is_rejected_before_data_or_disk(offline: OfflineRun, exp_id: str) -> None:
+    before = set(offline.runs_dir.parent.rglob("*"))
     with pytest.raises(ValueError, match="exp_id"):
         graph.run_evolution_loop(offline.config(), exp_id=exp_id)
     offline.market_loader.assert_not_called()
-    assert list(offline.runs_dir.parent.iterdir()) == []
+    assert set(offline.runs_dir.parent.rglob("*")) == before
 
 
 @pytest.mark.parametrize("budget", [0, -1])
@@ -1221,6 +1243,70 @@ def test_resume_rejects_mock_run_before_loading_or_writing(offline: OfflineRun) 
 
     assert _saved_artifacts(run_dir) == before
     offline.market_loader.assert_not_called()
+
+
+def test_run_persists_rag_version_and_resume_keeps_it_after_republish(
+    offline: OfflineRun, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = offline.config(budget=1)
+    factory = Mock(wraps=graph.default_evolution_services)
+    monkeypatch.setattr(graph, "default_evolution_services", factory)
+    offline.script(codes=[factors.SCALED])
+    run_dir = graph.run_evolution_loop(config, exp_id=EXP_ID)
+    assert load_run_index_version(run_dir) == OLD_INDEX_VERSION
+    factory.assert_called_once_with(config, index_version=OLD_INDEX_VERSION)
+
+    layout = _publish_offline_index(config, NEW_INDEX_VERSION)
+    assert layout.published_version() == NEW_INDEX_VERSION
+    config = offline.config(budget=2)
+    offline.script(codes=[factors.SPREAD])
+    graph.run_evolution_loop(config, exp_id=EXP_ID, resume=True)
+    factory.assert_called_with(config, index_version=OLD_INDEX_VERSION)
+    assert load_run_index_version(run_dir) == OLD_INDEX_VERSION
+    assert memory.load_manifest(run_dir).evaluated == 2
+
+    for path in layout.archives(OLD_INDEX_VERSION).values():
+        path.unlink()
+    before = _saved_artifacts(run_dir)
+    with pytest.raises(FileNotFoundError, match="Pinned RAG index archive is unavailable"):
+        graph.run_evolution_loop(offline.config(budget=3), exp_id=EXP_ID, resume=True)
+    assert _saved_artifacts(run_dir) == before
+
+
+def test_legacy_rag_run_is_read_only_without_its_original_index_version(
+    offline: OfflineRun,
+) -> None:
+    config = offline.config(budget=1)
+    offline.script(codes=[factors.SCALED])
+    run_dir = graph.run_evolution_loop(config, exp_id=EXP_ID)
+    (run_dir / RUN_INDEX_VERSION_FILE).unlink()
+    before = _saved_artifacts(run_dir)
+    offline.market_loader.reset_mock()
+
+    assert graph.run_evolution_loop(config, exp_id=EXP_ID, resume=True) == run_dir
+    with pytest.raises(ValueError, match="did not record its RAG index version"):
+        graph.run_evolution_loop(offline.config(budget=2), exp_id=EXP_ID, resume=True)
+    offline.market_loader.assert_not_called()
+    assert _saved_artifacts(run_dir) == before
+
+
+@pytest.mark.parametrize("ablation", ["no_rag", "full"])
+def test_version_checks_apply_only_to_default_rag_services(offline: OfflineRun, ablation: str):
+    config = offline.config(ablation, budget=1)
+    IndexLayout(config.rag).pointer.unlink()
+    services = None
+    if ablation == "full":
+        offline.market_loader.reset_mock()
+        with pytest.raises(FileNotFoundError, match="No versioned RAG indexes"):
+            graph.run_evolution_loop(config, exp_id=EXP_ID)
+        offline.market_loader.assert_not_called()
+        assert not offline.run_dir.exists()
+        services = graph.default_evolution_services(config)
+
+    offline.script(codes=[factors.SCALED])
+    run_dir = graph._run_evolution_loop(config, exp_id=EXP_ID, services=services)
+    assert memory.load_manifest(run_dir).status == "completed"
+    assert load_run_index_version(run_dir) is None
 
 
 @pytest.mark.parametrize("resume", [False, True], ids=["fresh", "resume"])

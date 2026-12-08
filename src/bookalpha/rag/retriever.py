@@ -21,10 +21,22 @@ def _cached_index(path: Path, inode: int, mtime: int) -> LibraryIndex:
 class HybridRetriever:
     """Pass the resolved experiment RAG and LLM configs when injecting the three ReAct tools."""
 
-    def __init__(self, config: RAGConfig, llm: LLMConfig | None = None) -> None:
+    def __init__(
+        self, config: RAGConfig, llm: LLMConfig | None = None, *, index_version: str | None = None
+    ) -> None:
         self.config = config
         self.llm = llm
         self.layout = IndexLayout(config)
+        self._pinned = None if index_version is None else self.layout.archives(index_version)
+        if self._pinned is not None:
+            for path in self._pinned.values():
+                if not path.is_file():
+                    raise FileNotFoundError(f"Pinned RAG index archive is unavailable: {path}")
+
+    def _archives(self) -> dict[LibraryType, Path]:
+        if self._pinned is not None:
+            return self._pinned
+        return self.layout.published()
 
     def _library(self, path: Path) -> LibraryIndex:
         stat = path.stat()
@@ -51,7 +63,7 @@ class HybridRetriever:
             view = "raw_chunk" if cfg.default_view == "raw_chunk" else "mechanism_card"
         if include_proxyable is None:
             include_proxyable = cfg.include_proxyable
-        db = self._library(self.layout.published()[library_type])
+        db = self._library(self._archives()[library_type])
         excluded = set(exclude_chapters or [])
         wanted = set(symptoms or [])
         eligible = {
@@ -115,7 +127,7 @@ class HybridRetriever:
                 result.text = result.mechanism_summary
             return result
 
-        for path in self.layout.published().values():
+        for path in self._archives().values():
             db = self._library(path)
             if chunk_id in db.positions:
                 break
