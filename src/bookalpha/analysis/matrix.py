@@ -6,7 +6,7 @@ from pathlib import Path
 
 from bookalpha.agents.graph import run_evolution_loop
 from bookalpha.config import ExperimentConfig, load_experiment_config
-from bookalpha.schemas import BacktestSummary, RunManifest
+from bookalpha.schemas import RunManifest
 
 # idea RAG, remediation RAG, diagnosis, maximum iterations per seed
 GROUPS = {
@@ -76,21 +76,13 @@ def run_matrix(configs: Path, runs: Path, budget: int | None, resume: bool, froz
         states[group] = checkpoint(path, cfg, frozen=frozen).status if path.exists() else None
 
     if frozen:
+        from bookalpha.backtest.evaluation import seal_frozen_matrix
+
         if any(status != "completed" for status in states.values()):
             raise ValueError("Frozen evaluation requires four completed, full-budget experiments")
         if any(p.parent.name not in matrix for p in runs.glob("*/manifest.json")):
             raise ValueError("Use a dedicated matrix directory for frozen evaluation")
-        for file in runs.glob("*/backtest/*.json"):
-            backtest = BacktestSummary.model_validate_json(file.read_bytes())
-            if backtest.test is not None:
-                raise ValueError(f"{file}: held-out metrics already exist")
-        # Exclusive creation also blocks overlapping handoffs. A failed M1 invocation
-        # can have consumed Test, so retain its receipt for manual reconciliation.
-        receipt = runs / ".m6-frozen-evaluation"
-        try:
-            receipt.touch(exist_ok=False)
-        except FileExistsError as exc:
-            raise ValueError(f"{receipt}: frozen evaluation was already requested") from exc
+        seal_frozen_matrix(runs, list(matrix), ("csi300", "csi500"))
         return
 
     for group, cfg in matrix.items():

@@ -30,7 +30,7 @@ def persist(cfg, group, status="completed"):
 
 def test_mixed_resume_and_frozen_handoff(tmp_path, monkeypatch):
     configs = Path("configs/ablations")
-    groups = matrix.load_matrix(configs, tmp_path, 3)
+    groups = matrix.load_matrix(configs, tmp_path, 2)
     persist(groups["full"], "full")
     persist(groups["no_rag"], "no_rag", "paused")
     calls = []
@@ -40,16 +40,18 @@ def test_mixed_resume_and_frozen_handoff(tmp_path, monkeypatch):
         return persist(cfg, exp_id)
 
     monkeypatch.setattr(matrix, "run_evolution_loop", producer)
-    args = ["--runs-dir", str(tmp_path), "--budget", "3"]
+    args = ["--runs-dir", str(tmp_path), "--budget", "2"]
     assert main([*args, "--evaluate-frozen"]) == 1
     assert main([*args, "--resume"]) == 0
-    assert calls == [("no_rag", True, 3), ("no_evolution", False, 3), ("no_diagnosis", False, 3)]
+    assert calls == [("no_rag", True, 2), ("no_evolution", False, 2), ("no_diagnosis", False, 2)]
     runner = Mock(return_value=Mock(returncode=7))
     monkeypatch.setattr("scripts.run_ablations.subprocess.run", runner)
     snapshots = sorted(tmp_path.glob("*/config_snapshot.yaml"))
     assert len(snapshots) == 4
     for snap in snapshots[:-1]:
         snap.write_text(snap.read_text().replace("config_frozen: false", "config_frozen: true"))
+    for snap in snapshots:
+        shutil.copy("tests/fixtures/runs/demo/evolution_tree.jsonl", snap.parent)
     assert main([*args, "--evaluate-frozen"]) == 1
     assert not (tmp_path / ".m6-frozen-evaluation").exists()
     runner.assert_not_called()
@@ -63,8 +65,10 @@ def test_mixed_resume_and_frozen_handoff(tmp_path, monkeypatch):
     assert main([*args, "--resume"]) == 1
     assert main([*args, "--evaluate-frozen"]) == 7
     assert runner.call_args.args[0][-4:] == [str(tmp_path), "--universes", "csi300", "csi500"]
-    assert main([*args, "--evaluate-frozen"]) == 1
-    runner.assert_called_once()
+    receipt = (tmp_path / ".m6-frozen-evaluation").read_bytes()
+    assert main([*args, "--evaluate-frozen"]) == 7
+    assert (tmp_path / ".m6-frozen-evaluation").read_bytes() == receipt
+    assert runner.call_count == 2
 
 
 def test_preflight_before_first_dispatch(tmp_path, monkeypatch):

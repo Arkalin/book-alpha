@@ -18,7 +18,9 @@ python scripts/run_ablations.py --runs-dir runs/matrix-01 --budget 50 --evaluate
 python scripts/export_report.py --runs-dir runs/matrix-01 --out-dir reports/matrix-01 --figures --pptx
 ```
 
-封存命令向 M1 传入 CSI300、CSI500，已有 Test 结果或封存请求记录会阻止重复调用。如果 M1 中途退出，保留 `.m6-frozen-evaluation`，核对 M1 日志和 Test 访问记录后再决定如何恢复。在此基线上 M4 和 M1 仍是占位，调用会返回错误。M6 不会自动模拟实证结果。
+封存命令先用 M1 校验四组的清单、配置、进化树与 CSI300、CSI500 股票池，确认没有旧的独立终评，再写入四组输入摘要 `.m6-frozen-evaluation`。任何一组不合格时都不会开启 Test 或创建新回执。M1 交接时再次校验摘要，防止输入在两个进程间被改动。
+
+如果 M1 中途退出，保留矩阵回执和各组的 `test_evaluation.sqlite3`，用完全相同的 `--evaluate-frozen` 命令恢复。M1 从回执重放已完成组的结果（包括补回缺失的 JSON），只运行尚未完成的组。发生输入变更、发现没有匹配回执的 Test 结果，或只留有旧版的空矩阵回执时，流程会拒绝终评；不要删除回执后重试。M6 不会自动模拟实证结果。
 
 ## 离线预览
 

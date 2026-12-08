@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 import tempfile
 from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import closing
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Annotated, Literal
 
 import numpy as np
 import pandas as pd
+from pydantic import BaseModel, ConfigDict, Field
 from scipy.stats import norm
 
 from bookalpha.config import ExperimentConfig, load_experiment_config
@@ -36,6 +40,29 @@ from bookalpha.schemas import (
 from .runner import run_qlib_backtest
 from .stats import compute_bh_fdr, compute_deflated_sharpe_ratio
 from .synthesis import ICIR_PROTOCOL, fit_synthesis
+
+_MATRIX_RECEIPT = ".m6-frozen-evaluation"
+_RUN_RECEIPT = "test_evaluation.sqlite3"
+
+
+class _MatrixReceipt(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    version: Literal[1]
+    universes: tuple[str, ...]
+    digests: dict[
+        Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]*$")],
+        Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")],
+    ] = Field(min_length=1)
+
+
+@dataclass(frozen=True)
+class _FrozenEvaluation:
+    manifest: RunManifest
+    config: ExperimentConfig
+    nodes: list[EvolutionNode]
+    digest: str
+    legacy_digest: str
 
 
 def _factor(node: EvolutionNode, frame: pd.DataFrame, cfg: ExperimentConfig) -> pd.Series:
@@ -130,6 +157,8 @@ def _load_frozen(run: Path) -> tuple[RunManifest, ExperimentConfig, list[Evoluti
             n.diagnosis is None or not n.diagnosis.gate.passed or not n.code
         ):
             raise ValueError(f"Accepted factor {n.node_id} has no passing diagnosis or code")
+        if n.diagnosis is not None and not n.code:
+            raise ValueError(f"Diagnosed factor {n.node_id} has no code")
     return manifest, cfg, nodes
 
 
@@ -269,8 +298,7 @@ def _publish(directory: Path, results: Mapping[str, str]) -> None:
             tmp.unlink(missing_ok=True)
 
 
-def evaluate_run(run: Path, universes: Sequence[str]) -> int:
-    """Lock the input specification before Test access. Replay completed results from disk."""
+def _prepare_frozen_evaluation(run: Path, universes: Sequence[str]) -> _FrozenEvaluation:
     manifest, cfg, nodes = _load_frozen(run)
     if (
         not universes
@@ -294,7 +322,117 @@ def evaluate_run(run: Path, universes: Sequence[str]) -> int:
     legacy_key = key
     if any(n.status == NodeStatus.ACCEPTED for n in nodes):
         key = hashlib.sha256(f"{key}:{ICIR_PROTOCOL}".encode()).hexdigest()
-    with closing(sqlite3.connect(run / "test_evaluation.sqlite3", timeout=1)) as db:
+    return _FrozenEvaluation(manifest, cfg, nodes, key, legacy_key)
+
+
+def _reject_untracked_results(run: Path) -> None:
+    for path in (run / "backtest").glob("*.json"):
+        previous = BacktestSummary.model_validate_json(path.read_bytes())
+        if previous.test is not None:
+            raise ValueError(f"{path} already contains Test results without a matching receipt")
+
+
+def _read_matrix_receipt(path: Path) -> _MatrixReceipt | None:
+    try:
+        payload = path.read_bytes()
+    except FileNotFoundError:
+        return None
+    try:
+        return _MatrixReceipt.model_validate_json(payload)
+    except ValueError as exc:
+        raise ValueError(
+            f"{path}: invalid or legacy frozen matrix receipt; reconcile manually"
+        ) from exc
+
+
+def _preflight_run_receipt(run: Path, digest: str, *, resuming: bool) -> None:
+    path = run / _RUN_RECEIPT
+    if path.exists():
+        if not resuming:
+            raise ValueError(f"{path}: Test was already requested outside this matrix")
+        # Read without creating or updating a receipt during the matrix preflight.
+        try:
+            with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as db:
+                tables = {
+                    row[0]
+                    for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+                }
+                row = (
+                    db.execute("SELECT digest FROM freeze WHERE id=1").fetchone()
+                    if "freeze" in tables
+                    else None
+                )
+                reports = (
+                    "reports" in tables and db.execute("SELECT 1 FROM reports LIMIT 1").fetchone()
+                )
+        except sqlite3.Error as exc:
+            raise ValueError(f"{path}: cannot verify frozen Test receipt: {exc}") from exc
+        if (row is not None and row[0] != digest) or (reports and row is None):
+            raise ValueError(f"{path}: Test receipt does not match the frozen matrix")
+        if reports:
+            return
+    _reject_untracked_results(run)
+
+
+def _matrix_digests(
+    root: Path,
+    groups: Sequence[str],
+    universes: Sequence[str],
+    previous: _MatrixReceipt | None,
+    *,
+    current: _FrozenEvaluation | None = None,
+) -> dict[str, str]:
+    if previous is not None and (
+        previous.universes != tuple(sorted(universes)) or previous.digests.keys() != set(groups)
+    ):
+        raise ValueError(f"{root}: groups or universes differ from the frozen matrix")
+    digests = {}
+    for group in groups:
+        path = root / group
+        prepared = (
+            current
+            if current is not None and current.manifest.exp_id == group
+            else _prepare_frozen_evaluation(path, universes)
+        )
+        if previous is not None and previous.digests[group] != prepared.digest:
+            raise ValueError(f"{path}: evaluation inputs changed since the matrix was frozen")
+        _preflight_run_receipt(path, prepared.digest, resuming=previous is not None)
+        digests[group] = prepared.digest
+    return digests
+
+
+def seal_frozen_matrix(root: Path, groups: Sequence[str], universes: Sequence[str]) -> None:
+    """Pin all runs before opening Test; only an identical matrix can resume the handoff."""
+    receipt_path = root / _MATRIX_RECEIPT
+    previous = _read_matrix_receipt(receipt_path)
+    digests = _matrix_digests(root, groups, universes, previous)
+    if previous is not None:
+        return
+    receipt = _MatrixReceipt(version=1, universes=tuple(sorted(universes)), digests=digests)
+    # Link the fully written receipt so interruption cannot leave a partially written lock.
+    with tempfile.TemporaryDirectory(dir=root) as temp:
+        ready = Path(temp) / _MATRIX_RECEIPT
+        with ready.open("w", encoding="utf-8") as stream:
+            stream.write(receipt.model_dump_json(indent=2) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            os.link(ready, receipt_path)
+        except FileExistsError as exc:
+            raise ValueError(f"{receipt_path}: another process froze this matrix; retry") from exc
+
+
+def evaluate_run(run: Path, universes: Sequence[str]) -> int:
+    """Lock the input specification before Test access. Replay completed results from disk."""
+    prepared = _prepare_frozen_evaluation(run, universes)
+    key, legacy_key = prepared.digest, prepared.legacy_digest
+    receipt = _read_matrix_receipt(run.parent / _MATRIX_RECEIPT)
+    if receipt is not None:
+        if run.name not in receipt.digests:
+            raise ValueError(f"{run}: not part of the frozen matrix")
+        # M6 and M1 are separate processes. Recheck the entire seal after handoff.
+        _matrix_digests(run.parent, list(receipt.digests), universes, receipt, current=prepared)
+    with closing(sqlite3.connect(run / _RUN_RECEIPT, timeout=1)) as db:
         db.execute("CREATE TABLE IF NOT EXISTS freeze (id INTEGER PRIMARY KEY, digest TEXT)")
         db.execute("CREATE TABLE IF NOT EXISTS reports (name TEXT PRIMARY KEY, payload TEXT)")
         with db:
@@ -319,11 +457,10 @@ def evaluate_run(run: Path, universes: Sequence[str]) -> int:
                         results[name] = summary.model_dump_json(indent=2)
             elif not results:
                 # Preserve completed Test reports imported from another machine or workflow.
-                for path in (run / "backtest").glob("*.json"):
-                    previous = BacktestSummary.model_validate_json(path.read_bytes())
-                    if previous.test is not None:
-                        raise ValueError(f"{path} already contains Test results without a receipt")
-                for summary in _backtests(manifest, cfg, nodes, universes):
+                _reject_untracked_results(run)
+                for summary in _backtests(
+                    prepared.manifest, prepared.config, prepared.nodes, universes
+                ):
                     name = f"{summary.universe}_{summary.synthesis_mode.value}.json"
                     results[name] = summary.model_dump_json(indent=2)
                 db.executemany("INSERT INTO reports VALUES(?, ?)", results.items())
