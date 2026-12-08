@@ -1010,6 +1010,15 @@ def test_resume_starts_at_next_seed_after_terminal_node(
         assert (snapshot_path.read_bytes(), snapshot_path.stat().st_mtime_ns) == snapshot_before
 
 
+def test_resume_cannot_switch_auth_provider(offline: OfflineRun) -> None:
+    config = offline.config(budget=1)
+    offline.script(codes=[factors.SCALED])
+    graph.run_evolution_loop(config, exp_id=EXP_ID)
+    config.llm.provider.protocol = "codex_oauth"
+    with pytest.raises(ValueError, match=r"llm\.provider\.protocol does not match"):
+        graph.run_evolution_loop(config, exp_id=EXP_ID, resume=True)
+
+
 def test_resume_does_not_follow_cursor_into_a_terminal_seed(offline: OfflineRun) -> None:
     config = offline.config(budget=2)
     offline.script(codes=[factors.SPREAD, factors.SCALED], revisions=[_revision()])

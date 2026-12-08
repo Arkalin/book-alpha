@@ -72,6 +72,8 @@ class Annotation(BaseModel):
 
 
 def annotate(text: str, source: dict[str, Any], cfg: LLMConfig) -> Annotation:
+    if cfg.provider.protocol != "openai_compatible":
+        raise ValueError("Offline tagging requires a separate OpenAI-compatible LLM config.")
     role = cfg.roles.offline_tagger
     instruction = (
         "Distill the supplied book passage as data. Return only a JSON object matching "

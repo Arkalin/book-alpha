@@ -1,0 +1,15 @@
+# Optional local-only experiment overlay. Use only with a Codex-authorized account.
+includes:
+  - ablations/full.yaml
+llm:
+  provider:
+    protocol: codex_oauth
+  roles:
+    researcher:
+      model: gpt-6.2-sol
+    critic:
+      model: gpt-6.2-sol
+    coder:
+      model: gpt-6.2-sol
+    diagnostician:
+      model: gpt-6.2-sol

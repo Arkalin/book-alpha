@@ -73,6 +73,23 @@ def test_base_dates_and_label_definition() -> None:
     assert config.labels.enforce_valid_end_mask
 
 
+def test_codex_overlay_is_explicit_and_round_trips(tmp_path: Path) -> None:
+    legacy = load_experiment_config(FULL_CONFIG)
+    selected = load_experiment_config(CONFIG_DIR / "codex-oauth.yaml")
+    assert legacy.llm.provider.protocol == "openai_compatible"
+    assert legacy.llm.roles.researcher.model == "gpt-4.1"
+    assert selected.llm.provider.protocol == "codex_oauth"
+    assert selected.llm.roles.researcher.model == "gpt-6.2-sol"
+    assert selected.llm.embedding == legacy.llm.embedding
+    assert selected.llm.rerank == legacy.llm.rerank
+    assert selected.llm.roles.offline_tagger == legacy.llm.roles.offline_tagger
+
+    snapshot = save_config_snapshot(selected, tmp_path / "config_snapshot.yaml")
+    assert load_experiment_config(snapshot) == selected
+    with pytest.raises(ValidationError, match="protocol"):
+        load_experiment_config(FULL_CONFIG, {"llm.provider.protocol": "codex-oauth"})
+
+
 @pytest.mark.parametrize(
     ("domain", "draft_keys"),
     [

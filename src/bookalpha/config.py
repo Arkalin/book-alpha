@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from copy import deepcopy
 from datetime import date
 from pathlib import Path
-from typing import Annotated, Any, TypeVar
+from typing import Annotated, Any, Literal, TypeVar
 
 import yaml
 from pydantic import (
@@ -133,7 +133,7 @@ class EndpointConfig(StrictConfigModel):
 
 
 class ProviderConfig(EndpointConfig):
-    protocol: str
+    protocol: Literal["openai_compatible", "codex_oauth"]
 
 
 class ModelEndpointConfig(EndpointConfig):

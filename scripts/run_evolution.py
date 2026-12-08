@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import re
 import sys
+import time
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from uuid import uuid4
@@ -47,6 +48,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         overrides = {"evolution.budget": budget} if budget is not None else None
         config = load_experiment_config(args.config, overrides)
+        if config.llm.provider.protocol == "codex_oauth":
+            from bookalpha.utils.codex import open_app_server
+
+            # Guide a new user to login before opening a run or loading research data.
+            deadline = time.monotonic() + 10
+            with open_app_server(deadline) as server:
+                server.require_chatgpt(deadline)
         exp_id: str | None = args.exp_id
         if exp_id is None:
             exp_id = _generate_exp_id(config.evolution.ablation_name)

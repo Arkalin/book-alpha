@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -34,6 +35,23 @@ from bookalpha.schemas import (
 @pytest.fixture(scope="session")
 def repo_root() -> Path:
     return Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture
+def codex_state(repo_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    if sys.platform not in ("darwin", "linux"):
+        pytest.skip("Codex stdio integration is supported on macOS and Linux")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    executable = bin_dir / "codex"
+    fake = repo_root / "tests" / "fixtures" / "fake_codex.py"
+    executable.write_text(f"#!{sys.executable}\n" + fake.read_text())
+    executable.chmod(0o700)
+    state = tmp_path / "isolated"
+    monkeypatch.setenv("PATH", str(bin_dir))
+    monkeypatch.setenv("BOOKALPHA_CODEX_STATE_DIR", str(state))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "unrelated"))
+    return state
 
 
 @pytest.fixture

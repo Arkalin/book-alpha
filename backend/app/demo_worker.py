@@ -13,7 +13,7 @@ from dotenv import load_dotenv
 
 from bookalpha.config import ExperimentConfig, load_experiment_config
 
-from .config import REPO_ROOT
+from .config import CODEX_WEB_UNAVAILABLE, REPO_ROOT
 
 
 def resolve_single_seed_callable(
@@ -46,6 +46,8 @@ def invoke_single_seed_demo(
     runner_target: str | None = None,
 ) -> Any:
     """Only call the dedicated M4 demo entrypoint, with its topic and bounded config."""
+    if config.llm.provider.protocol == "codex_oauth":
+        raise ValueError(CODEX_WEB_UNAVAILABLE)
     fn = runner_fn or resolve_single_seed_callable(runner_target)
     return fn(config, exp_id=exp_id, topic=topic or None)
 

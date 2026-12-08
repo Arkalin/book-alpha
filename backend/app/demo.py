@@ -21,7 +21,7 @@ from dotenv import dotenv_values
 from bookalpha.config import load_experiment_config
 from bookalpha.schemas import EventRecord, NodePayload, RunPayload
 
-from .config import REPO_ROOT, BackendSettings
+from .config import CODEX_WEB_UNAVAILABLE, REPO_ROOT, BackendSettings
 from .schemas import DemoCompletion, DemoRunRequest, DemoRunResponse
 from .store import ArtifactCorruptError, ExperimentNotFoundError, InvalidIdentifierError, RunStore
 
@@ -121,6 +121,8 @@ class DefaultLiveDemoRunner:
             config = load_experiment_config(self.config_path)
         except (ValueError, OSError, yaml.YAMLError) as exc:
             return False, f"Cannot load evolution config: {exc}"
+        if config.llm.provider.protocol == "codex_oauth":
+            return False, CODEX_WEB_UNAVAILABLE
         key = config.llm.provider.api_key_env
         if not os.environ.get(key, dotenv_values(REPO_ROOT / ".env").get(key)):
             return False, f"{key} is not configured; falling back to offline event replay."

@@ -92,7 +92,7 @@ book-alpha/
 
 - **Python**：仅支持 3.11.x
 - **Node.js**：22.18+（看板与其测试）
-- **硬件要求**：普通笔记本 CPU 即可完成回测与实验（LLM、Embedding、Rerank 均通过 OpenAI 兼容 API 调用；PDF 公式解析可使用 MinerU 云端 API 或离线预处理后共享 Markdown）
+- **硬件要求**：普通笔记本 CPU 即可完成回测与实验（LLM 默认使用 OpenAI 兼容 API；Embedding、Rerank 和 PDF 解析各用独立配置）
 
 ```bash
 # 1. 创建虚拟环境并安装 Python 依赖
@@ -117,6 +117,20 @@ cp .env.example .env
 pip install -e ".[dev,all]"          # 解析本地 PDF 可另装 .[parse]
 npm ci --prefix frontend
 ```
+
+### 可选：用自己的 Codex 授权运行本机实验
+
+在 macOS 或 Linux 安装[官方 Codex CLI](https://learn.chatgpt.com/docs/cli) 的独立可执行文件并放入 `PATH`，确认 `codex --version` 为 `codex-cli 0.174.0`。安装 BookAlpha 后，在仓库根目录运行：
+
+```bash
+python scripts/codex_auth.py login       # 打开终端给出的 OpenAI 链接；Ctrl+C 可取消
+python scripts/codex_auth.py status      # 检查本地登录状态，不调用模型
+python scripts/run_evolution.py --config configs/codex-oauth.yaml --budget 1
+```
+
+先按下文准备 Train/Valid 数据和 RAG 索引；Embedding、Rerank 和离线语料处理仍用各自原有配置。此示例给在线角色选择 `gpt-6.2-sol`，如账户不支持，请在配置副本中替换为该账户可用的模型。Codex 使用账户自身的计划额度或已配置的 credits；不回退到 `LLM_API_KEY`，也不使用快速档。现有 `temperature` 和 `max_tokens` 不约束 Codex，角色超时仍生效。
+
+授权失效时重新运行 `python scripts/codex_auth.py login`；需要切换账号可先执行 `python scripts/codex_auth.py logout`。授权由 Codex 保存在 `~/.bookalpha/codex-oauth/profile`，与普通 Codex 登录独立；可用 `BOOKALPHA_CODEX_STATE_DIR` 指定仓库外的专用私有目录。不要复制或分享该目录。此选项仅用于本机 CLI；Web 演示不会使用本机会话，普通配置仍走原有 API Key 路径。
 
 ---
 

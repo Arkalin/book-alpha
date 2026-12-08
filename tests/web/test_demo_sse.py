@@ -21,14 +21,14 @@ from backend.app.demo import (  # noqa: E402
     DemoTaskManager,
     LiveExecutionError,
 )
+from backend.app.demo_worker import invoke_single_seed_demo, resolve_single_seed_callable  # noqa: E402
 from backend.app.demo_worker import main as run_demo_worker  # noqa: E402
-from backend.app.demo_worker import resolve_single_seed_callable  # noqa: E402
 from backend.app.main import create_app  # noqa: E402
 from backend.app.schemas import DemoCompletion, DemoRunRequest  # noqa: E402
 from backend.app.store import RunStore  # noqa: E402
 
 from bookalpha.agents import graph  # noqa: E402
-from bookalpha.config import ExperimentConfig  # noqa: E402
+from bookalpha.config import ExperimentConfig, load_experiment_config  # noqa: E402
 from bookalpha.schemas import EventRecord, NodePayload, NodeStatus, RunManifest, RunPayload  # noqa: E402
 
 
@@ -162,6 +162,31 @@ def test_demo_auto_falls_back_to_replay_and_streams_valid_sse(
             assert [frame["id"] for frame in resumed_frames] == ["event-6", "event-7"]
 
     asyncio.run(run())
+
+
+def test_web_rejects_codex_even_when_legacy_key_is_available(
+    repo_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_path = repo_root / "configs" / "codex-oauth.yaml"
+    monkeypatch.setenv("BOOKALPHA_DEMO_CONFIG", str(config_path))
+    monkeypatch.setenv("LLM_API_KEY", "must-not-fallback")
+    app = create_app(runs_dir=repo_root / "tests" / "fixtures" / "runs")
+
+    async def run() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            live = await client.post("/api/demo/run", json={"mode": "live"})
+            assert live.status_code == 503
+            assert "local BookAlpha CLI" in str(live.json())
+            auto = await client.post("/api/demo/run", json={"mode": "auto"})
+            assert auto.status_code == 200
+            assert auto.json()["mode"] == "replay"
+            assert "local BookAlpha CLI" in auto.json()["fallback_reason"]
+
+    asyncio.run(run())
+    config = load_experiment_config(config_path)
+    with pytest.raises(ValueError, match="local BookAlpha CLI"):
+        invoke_single_seed_demo(config, exp_id="must-not-run", topic="")
 
 
 def test_single_producer_concurrent_subscribers_and_post_completion_reconnect(

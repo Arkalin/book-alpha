@@ -1,4 +1,4 @@
-"""Role-specific clients for OpenAI-compatible chat completions."""
+"""Role-specific model clients with shared tool and structured output handling."""
 
 from __future__ import annotations
 
@@ -37,6 +37,14 @@ class UsageCallback(Protocol):
         output_tokens: int,
         retries: int,
     ) -> None: ...
+
+
+class _CompletionTransport(Protocol):
+    def __call__(
+        self,
+        messages: list[dict[str, Any]],
+        tools: Sequence[dict[str, Any]],
+    ) -> dict[str, Any]: ...
 
 
 @dataclass(frozen=True)
@@ -183,6 +191,7 @@ class RoleLLMClient:
         api_key: str | None = None,
         base_url: str | None = None,
         client: Any | None = None,
+        completion_transport: _CompletionTransport | None = None,
         on_usage: UsageCallback | None = None,
         retry_min_wait: float = 0.5,
         retry_max_wait: float = 8.0,
@@ -193,7 +202,8 @@ class RoleLLMClient:
         self.on_usage: UsageCallback | None = on_usage
         self._retry_min_wait = retry_min_wait
         self._retry_max_wait = retry_max_wait
-        if client is None:
+        self._completion_transport = completion_transport
+        if client is None and completion_transport is None:
             from openai import OpenAI
 
             client = OpenAI(
@@ -260,13 +270,16 @@ class RoleLLMClient:
             for attempt in attempts:
                 with attempt:
                     retries = attempt.retry_state.attempt_number - 1
-                    response = self._client.chat.completions.create(
-                        model=self.model,
-                        messages=messages,
-                        temperature=self.role_config.temperature,
-                        max_tokens=self.role_config.max_tokens,
-                        **options,
-                    )
+                    if self._completion_transport is not None:
+                        response = self._completion_transport(messages, tools)
+                    else:
+                        response = self._client.chat.completions.create(
+                            model=self.model,
+                            messages=messages,
+                            temperature=self.role_config.temperature,
+                            max_tokens=self.role_config.max_tokens,
+                            **options,
+                        )
         except BaseException as exc:
             self._report_usage(None, retries)
             if self._is_transient_error(exc):
@@ -405,14 +418,20 @@ def create_llm_client(
     on_usage: UsageCallback | None = None,
     client: Any | None = None,
 ) -> RoleLLMClient:
-    """Resolve a configured role and construct its chat completion client."""
+    """Resolve a configured role and construct its selected model client."""
     supported_roles = type(config.roles).model_fields
     if role not in supported_roles:
         roles = ", ".join(supported_roles)
         raise ValueError(f"Unknown LLM role {role!r}. Supported roles: {roles}")
 
+    role_config = getattr(config.roles, role)
     api_key = base_url = None
-    if client is None:
+    completion_transport: _CompletionTransport | None = None
+    if client is None and config.provider.protocol == "codex_oauth":
+        from .codex_completion import CodexCompletion
+
+        completion_transport = CodexCompletion(role_config.model, role_config.timeout_seconds)
+    elif client is None:
         key_env = config.provider.api_key_env
         api_key = os.environ.get(key_env, "").strip()
         if not api_key:
@@ -422,9 +441,10 @@ def create_llm_client(
 
     return RoleLLMClient(
         role=role,
-        role_config=getattr(config.roles, role),
+        role_config=role_config,
         api_key=api_key,
         base_url=base_url,
         client=client,
+        completion_transport=completion_transport,
         on_usage=on_usage,
     )

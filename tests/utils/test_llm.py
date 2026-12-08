@@ -60,6 +60,26 @@ class ToolResult(BaseModel):
     label: str
 
 
+def test_factory_routes_opt_in_without_reading_api_credentials(
+    llm_config: LLMConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("tenacity")
+    from bookalpha.utils import codex_completion
+
+    # Verify selection independently from the app-server protocol tests.
+    fake = Mock(return_value={"choices": [{"message": {"content": "codex-only"}}]})
+    constructor = Mock(return_value=fake)
+    monkeypatch.setattr(codex_completion, "CodexCompletion", constructor)
+    monkeypatch.delenv(llm_config.provider.api_key_env, raising=False)
+    with pytest.raises(ValueError, match=llm_config.provider.api_key_env):
+        create_llm_client(llm_config, role="researcher")
+    llm_config.provider.protocol = "codex_oauth"
+    client = create_llm_client(llm_config, role="researcher")
+    assert client.complete_text(system_prompt="system", user_prompt="user") == "codex-only"
+    role = llm_config.roles.researcher
+    constructor.assert_called_once_with(role.model, role.timeout_seconds)
+
+
 @pytest.fixture
 def llm_config(repo_root: Path) -> LLMConfig:
     return load_llm_config(repo_root / "configs" / "llm.yaml")
