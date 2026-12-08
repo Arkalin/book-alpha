@@ -65,11 +65,13 @@ def schedule_exploration_modes(
         mode: getattr(quotas, mode) for mode in EXPLORATION_MODES
     }
     priority = [mode for mode in EXPLORATION_MODES if weights[mode] > 0.0]
+    total = sum(weights.values())
+    normalized = {mode: weights[mode] / total for mode in priority}
     Random(random_seed).shuffle(priority)
     counts = dict.fromkeys(priority, 0)
     schedule: list[ExplorationMode] = []
     for step in range(1, count + 1):
-        deficits = {mode: step * weights[mode] - counts[mode] for mode in priority}
+        deficits = {mode: step * normalized[mode] - counts[mode] for mode in priority}
         largest_deficit = max(deficits.values())
         chosen = next(mode for mode in priority if largest_deficit - deficits[mode] <= 1e-12)
         counts[chosen] += 1
@@ -184,8 +186,9 @@ class RuntimeContext:
         else:
             raise TypeError("payload must be a RunPayload, NodePayload, or GatePayload")
 
+        candidate_seq = self.event_seq + 1
         event = EventRecord(
-            event_id=self.next_event_id(),
+            event_id=f"event-{candidate_seq}",
             exp_id=self.exp_id,
             timestamp=datetime.now(UTC),
             stage=stage,
@@ -198,6 +201,7 @@ class RuntimeContext:
         )
         if persist:
             append_event(self.run_dir, event)
+        self.event_seq = candidate_seq
         if self.on_event is not None:
             self.on_event(event)
         return event

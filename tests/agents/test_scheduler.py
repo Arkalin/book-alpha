@@ -64,6 +64,21 @@ def test_exploration_schedule_is_reproducible_and_prefix_consistent(random_seed:
     assert tuple(counts.values()) in {(22, 15, 13), (23, 15, 12)}
 
 
+def test_exploration_schedule_normalizes_quotas_within_config_tolerance() -> None:
+    quotas = ExplorationQuotasConfig(single_source=1.0, cross_synthesis=1e-6, first_principles=0.0)
+    weights = {mode: getattr(quotas, mode) for mode in EXPLORATION_MODES}
+    total = sum(weights.values())
+    assert total != 1.0
+
+    # A long schedule makes the drift from the unnormalized quotas observable.
+    count = 2_100_000
+    schedule = schedule_exploration_modes(count, quotas, random_seed=42)
+    assert len(schedule) == count
+    for mode in EXPLORATION_MODES:
+        target = count * (weights[mode] / total)
+        assert abs(schedule.count(mode) - target) < 1.0
+
+
 def test_random_seed_breaks_tied_deficits() -> None:
     quotas = ExplorationQuotasConfig(single_source=0.5, cross_synthesis=0.5, first_principles=0.0)
     assert {
@@ -211,6 +226,7 @@ def test_runtime_persists_events_before_synchronous_callbacks(runtime: RuntimeCo
     observed: list[EventRecord] = []
 
     def on_event(event: EventRecord) -> None:
+        assert runtime.event_seq == parse_event_seq(event.event_id)
         expected = observed if event.stage == "preview" else [*observed, event]
         assert load_events(runtime.run_dir) == expected
         observed.append(event)
@@ -249,6 +265,31 @@ def test_runtime_persists_events_before_synchronous_callbacks(runtime: RuntimeCo
     assert preview.event_id == "event-11"
     assert observed == [started, node, gate, preview]
     assert load_events(runtime.run_dir) == [started, node, gate]
+
+
+def test_runtime_preserves_event_sequence_when_append_fails(
+    runtime: RuntimeContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_append(_run_dir: Path, _event: EventRecord) -> None:
+        raise OSError("event write failed")
+
+    observed: list[EventRecord] = []
+    runtime.on_event = observed.append
+    runtime.event_seq = 7
+    payload = RunPayload(status="running", budget=9, evaluated=0)
+
+    with monkeypatch.context() as patch:
+        patch.setattr("bookalpha.agents.state.append_event", fail_append)
+        with pytest.raises(OSError, match="event write failed"):
+            runtime.emit_event(stage="start", payload=payload)
+
+    assert runtime.event_seq == 7
+    assert observed == []
+
+    event = runtime.emit_event(stage="start", payload=payload)
+    assert event.event_id == "event-8"
+    assert runtime.event_seq == 8
+    assert observed == load_events(runtime.run_dir) == [event]
 
 
 def test_runtime_caches_role_clients_and_tracks_usage(runtime: RuntimeContext) -> None:
