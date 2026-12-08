@@ -14,6 +14,8 @@ from bookalpha.schemas import AVAILABLE_FIELDS
 from .quant_ops import _index
 
 MAX_PAYLOAD = 128 * 1024 * 1024
+_LIMIT_FLAGS = {"is_limit_up", "is_limit_down"}
+_UNKNOWN_FLAG = 2
 
 
 def prepare_frame(df: pd.DataFrame) -> pd.DataFrame:
@@ -41,14 +43,31 @@ def prepare_frame(df: pd.DataFrame) -> pd.DataFrame:
             if not frame[col].map(primitive).all():
                 raise ValueError("Industry values must be primitive strings or numbers")
         elif col.startswith("is_"):
-            if not frame[col].map(lambda v: isinstance(v, (bool, np.bool_))).all():
+            values = frame[col]
+            allow_unknown = col in _LIMIT_FLAGS
+            if (
+                not pd.api.types.is_bool_dtype(values)
+                and not values.map(
+                    lambda v, allow_unknown=allow_unknown: (
+                        isinstance(v, (bool, np.bool_)) or (allow_unknown and v is pd.NA)
+                    )
+                ).all()
+            ):
                 raise ValueError("Historical state fields must be boolean")
+            if not allow_unknown and values.isna().any():
+                raise ValueError("Suspension status must be known")
+            nullable = allow_unknown and (
+                isinstance(values.dtype, pd.BooleanDtype) or values.isna().any()
+            )
+            frame[col] = values.astype("boolean" if nullable else bool)
         elif not pd.api.types.is_numeric_dtype(frame[col]) or pd.api.types.is_complex_dtype(
             frame[col]
         ):
             raise ValueError("Market fields must be real numeric primitives")
         else:
-            frame[col] = frame[col].astype(float).replace([np.inf, -np.inf], np.nan)
+            # Qlib already stores prices and exposures in float32. Do not double them on the wire.
+            dtype = np.float32 if frame[col].dtype.name in {"float32", "Float32"} else np.float64
+            frame[col] = frame[col].astype(dtype).replace([np.inf, -np.inf], np.nan)
     return frame
 
 
@@ -64,7 +83,7 @@ def _unpack(value: str, dtype: str, count: int) -> np.ndarray:
 
 
 def encode_frame(frame: pd.DataFrame) -> dict[str, Any]:
-    # Column buffers keep a realistic CSI300 panel below the bounded JSON envelope.
+    # Typed column buffers keep a realistic CSI500 panel below the bounded JSON envelope.
     index = frame.index.remove_unused_levels()
     columns: dict[str, Any] = {}
     for name in frame:
@@ -75,9 +94,16 @@ def encode_frame(frame: pd.DataFrame) -> dict[str, Any]:
                 "unique": unique.tolist(),
             }
         elif name.startswith("is_"):
-            columns[name] = _pack(frame[name].to_numpy(dtype="u1"))
+            columns[name] = {
+                "nullable": isinstance(frame[name].dtype, pd.BooleanDtype),
+                "values": _pack(frame[name].to_numpy(dtype="u1", na_value=_UNKNOWN_FLAG)),
+            }
         else:
-            columns[name] = _pack(frame[name].to_numpy(dtype="<f8", na_value=np.nan))
+            dtype = "<f4" if frame[name].dtype == np.dtype("float32") else "<f8"
+            columns[name] = {
+                "dtype": dtype,
+                "values": _pack(frame[name].to_numpy(dtype=dtype, na_value=np.nan)),
+            }
     return {
         "count": len(frame),
         "dates": [v.isoformat() for v in index.levels[0]],
@@ -120,12 +146,22 @@ def decode_frame(payload: dict[str, Any]) -> pd.DataFrame:
             values[codes >= 0] = unique[codes[codes >= 0]]
             data[name] = values
         elif name.startswith("is_"):
-            values = _unpack(column, "u1", count)
-            if (values > 1).any():
+            nullable = column["nullable"]
+            if type(nullable) is not bool or (nullable and name not in _LIMIT_FLAGS):
+                raise ValueError("Invalid flag nullability")
+            flags = _unpack(column["values"], "u1", count)
+            if (flags > (_UNKNOWN_FLAG if nullable else 1)).any():
                 raise ValueError("Invalid boolean column")
-            data[name] = values.astype(bool)
+            data[name] = (
+                pd.arrays.BooleanArray(flags == 1, flags == _UNKNOWN_FLAG)
+                if nullable
+                else flags.astype(bool)
+            )
         else:
-            data[name] = _unpack(column, "<f8", count)
+            dtype = column["dtype"]
+            if dtype not in ("<f4", "<f8"):
+                raise ValueError("Invalid numeric column type")
+            data[name] = _unpack(column["values"], dtype, count)
     return pd.DataFrame(data, index=index)
 
 

@@ -266,7 +266,10 @@ def _dynamic(
             if col.startswith("is_"):
                 perturbed.loc[~mask, col] = ~perturbed.loc[~mask, col]
             elif col != "industry":
-                perturbed.loc[~mask, col] *= rng.uniform(2, 20, int((~mask).sum()))
+                values = perturbed.loc[~mask, col].to_numpy()
+                # Changing a column's dtype could also change calculations before the cutoff.
+                changed = values * rng.uniform(2, 20, len(values))
+                perturbed.loc[~mask, col] = changed.astype(values.dtype)
         altered = _run_worker(code, perturbed, cfg, deadline).loc[mask]
         mature = sample.loc[mask].groupby(level="instrument").cumcount() >= history
         signals = [s.loc[mature] for s in (full, truncated, altered)]
@@ -358,8 +361,9 @@ def execute_factor_in_sandbox(
             report.health_check = check_output_health(result, frame.index)
             raise _WorkerError("Health", "Infinite output values, including warmup")
         mature = frame.groupby(level="instrument").cumcount() >= history
-        if not mature.groupby(level="instrument").any().all():
-            raise _WorkerError("Health", "No mature observations for some instruments")
+        # Late entrants in a dynamic universe may not complete the factor's warmup.
+        if not mature.any():
+            raise _WorkerError("Health", "No mature observations")
         report.health_check = check_output_health(
             result.loc[mature],
             frame.index[mature],
