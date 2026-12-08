@@ -61,6 +61,20 @@ def test_with_real_search(monkeypatch, tmp_path):
     demo.build_demo(tmp_path)
 ```
 
+M4 创建实验服务时，把已解析的配置传入同一个检索器。这样两个搜索工具和原文回查共用本次实验的索引目录，嵌入与精排使用快照中的模型设置。独立脚本仍可直接调用 `bookalpha.rag.tools` 中的三个函数。
+
+```python
+from bookalpha.agents.services import EvolutionServices
+from bookalpha.rag import HybridRetriever
+
+retrieval = HybridRetriever(config.rag, config.llm)
+services = EvolutionServices(
+    search_alpha_ideas=retrieval.search_alpha_ideas,
+    search_remediation=retrieval.search_remediation,
+    get_chapter_context=retrieval.get_chapter_context,
+)
+```
+
 反向替换时，在业务测试中将被测模块引用的 `load_market_data` 等指向 `testing.market` 对应函数。M4 的替身 `demo.run_evolution_loop(cfg, exp_id="trial")` 只接受新建的 `full`、预算 2 实验，不模拟其他消融组或恢复。M3 的替身只识别 `SPREAD`、`SCALED` 和 `LOOKAHEAD`，其他代码返回失败，不调用 `exec`。
 
 演示固定为 `leak` 沙箱失败、`spread` 需修正、`scaled` 入池。替换服务后若决策不符，生成器会在创建实验目录前报错。配置快照记录实际的 `--runs-dir`。回放按节点顺序核对门控、决策、累计评估数及起止事件，不接受残缺的事件流。

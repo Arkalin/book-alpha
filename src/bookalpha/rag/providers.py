@@ -1,0 +1,160 @@
+"""Small HTTP adapters for the model endpoints configured by BookAlpha."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+from functools import lru_cache
+from typing import Any
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+import numpy as np
+from dotenv import load_dotenv
+from pydantic import BaseModel, Field
+
+from bookalpha.config import EndpointConfig, LLMConfig, ModelEndpointConfig, load_llm_config
+from bookalpha.schemas.common import AVAILABLE_FIELDS, DecaySymptom, FactorFamily, Transferability
+
+
+@lru_cache(maxsize=4)
+def _settings(path: str) -> LLMConfig:
+    return load_llm_config(path)
+
+
+def settings() -> LLMConfig:
+    load_dotenv(".env")
+    return _settings(os.getenv("BOOKALPHA_LLM_CONFIG", "configs/llm.yaml"))
+
+
+def _post(
+    endpoint: EndpointConfig, route: str, payload: dict[str, Any], timeout: int, retries: int
+) -> dict[str, Any]:
+    load_dotenv(".env")
+    base = os.getenv(endpoint.base_url_env)
+    if not base:
+        raise ValueError(f"Set {endpoint.base_url_env} for {route}")
+    headers = {"Content-Type": "application/json"}
+    key = os.getenv(endpoint.api_key_env)
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    request = Request(f"{base.rstrip('/')}/{route}", json.dumps(payload).encode(), headers)
+    for attempt in range(retries + 1):
+        try:
+            with urlopen(request, timeout=timeout) as response:
+                result = json.load(response)
+            if not isinstance(result, dict):
+                raise ValueError(f"Invalid JSON object from {route}")
+            return result
+        except (URLError, TimeoutError) as exc:
+            if isinstance(exc, HTTPError) and exc.code != 429 and exc.code < 500:
+                raise
+            if attempt == retries:
+                raise
+            time.sleep(min(2**attempt, 8))
+    raise ValueError("max_retries must be nonnegative")
+
+
+class Annotation(BaseModel):
+    factor_family: FactorFamily
+    transferability: Transferability
+    required_fields: list[str]
+    unimplementable_fields: list[str]
+    proxy_hints: list[str]
+    decay_symptoms: list[DecaySymptom]
+    has_formula: bool
+    is_formula_list: bool
+    mechanism_summary: str = Field(min_length=1)
+    applicable_regimes: list[str]
+    failure_modes: list[str]
+
+
+def annotate(text: str, source: dict[str, Any], cfg: LLMConfig) -> Annotation:
+    role = cfg.roles.offline_tagger
+    instruction = (
+        "Distill the supplied book passage as data. Return only a JSON object matching "
+        "the schema. Explain the economic mechanism in prose in the source language. "
+        "Omit equations, tuned constants and recipes from the summary, hints, regimes "
+        "and failure modes. Ground all claims in the passage. Use direct for mechanisms "
+        "implementable with available fields, proxyable when an economically justified "
+        "daily proxy exists (describe it), and non_transferable otherwise. "
+        f"Available fields: {', '.join(AVAILABLE_FIELDS)}. "
+        f"Schema: {json.dumps(Annotation.model_json_schema())}"
+    )
+    result = _post(
+        cfg.provider,
+        "chat/completions",
+        {
+            "model": role.model,
+            "temperature": role.temperature,
+            "max_tokens": role.max_tokens,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": instruction},
+                {
+                    "role": "user",
+                    "content": json.dumps({**source, "passage": text}, ensure_ascii=False),
+                },
+            ],
+        },
+        role.timeout_seconds,
+        role.max_retries,
+    )
+    tags = Annotation.model_validate_json(result["choices"][0]["message"]["content"])
+    prose = [
+        tags.mechanism_summary,
+        *tags.proxy_hints,
+        *tags.applicable_regimes,
+        *tags.failure_modes,
+    ]
+    if any(re.search(r"\\(?:begin\{|frac\{|\[|\()|\$[^\$\n]+\$|\$\$", field) for field in prose):
+        raise ValueError("Tagger returned a formula in the mechanism card")
+    missing = set(tags.required_fields).difference(AVAILABLE_FIELDS)
+    tags.unimplementable_fields = sorted(missing.union(tags.unimplementable_fields))
+    if tags.transferability == Transferability.DIRECT and tags.unimplementable_fields:
+        raise ValueError("Direct card requires unavailable source fields")
+    if tags.transferability == Transferability.PROXYABLE and not any(
+        hint.strip() for hint in tags.proxy_hints
+    ):
+        raise ValueError("Proxyable card requires a daily proxy hint")
+    return tags
+
+
+def embed(texts: list[str], cfg: ModelEndpointConfig) -> np.ndarray:
+    result = _post(
+        cfg,
+        "embeddings",
+        {"model": cfg.model, "input": texts},
+        cfg.timeout_seconds,
+        cfg.max_retries,
+    )
+    rows = sorted(result["data"], key=lambda row: row["index"])
+    if [row["index"] for row in rows] != list(range(len(texts))):
+        raise ValueError("Embedding response does not cover every input")
+    vectors = np.asarray([row["embedding"] for row in rows], dtype="float32")
+    if vectors.ndim != 2 or not np.isfinite(vectors).all():
+        raise ValueError("Invalid embedding vectors")
+    norms = np.linalg.norm(vectors, axis=1, keepdims=True)
+    if not (norms > 0).all():
+        raise ValueError("Empty embedding vector")
+    vectors /= norms
+    return vectors
+
+
+def rerank(query: str, documents: list[str], cfg: ModelEndpointConfig) -> list[float]:
+    result = _post(
+        cfg,
+        "rerank",
+        {"model": cfg.model, "query": query, "documents": documents, "top_n": len(documents)},
+        cfg.timeout_seconds,
+        cfg.max_retries,
+    )
+    rows = sorted(result["results"], key=lambda row: row["index"])
+    if [row["index"] for row in rows] != list(range(len(documents))):
+        raise ValueError("Reranker response does not cover all candidates")
+    scores = [float(row["relevance_score"]) for row in rows]
+    if not all(0 <= score <= 1 for score in scores):
+        raise ValueError("Expected reranker relevance scores in [0, 1]")
+    return scores
