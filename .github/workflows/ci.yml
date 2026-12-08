@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        extras: ["dev", "dev,backend"]
+        extras: ["dev", "dev,backend", "dev,agents"]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -30,4 +30,7 @@ jobs:
       - name: Require backend in the integration environment
         if: matrix.extras == 'dev,backend'
         run: python -c "from backend.app.main import app"
+      - name: Require agent dependencies in the graph environment
+        if: matrix.extras == 'dev,agents'
+        run: python -c "import langchain_core.runnables, langgraph.graph, openai, tenacity"
       - run: python -m pytest -ra

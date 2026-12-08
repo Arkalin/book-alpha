@@ -1,11 +1,23 @@
-"""Interface for comparing parent and candidate factor code."""
+"""Compare parent and candidate factor code."""
 
 from __future__ import annotations
+
+from difflib import unified_diff
 
 
 def compute_code_diff(
     old_code: str, new_code: str, *, fromfile: str = "parent.py", tofile: str = "candidate.py"
 ) -> str:
-    raise NotImplementedError(
-        "bookalpha.utils.diff.compute_code_diff is not implemented yet (planned for M4)."
+    """Return a unified diff of the two code strings."""
+    if old_code == new_code:
+        return ""
+
+    return "\n".join(
+        unified_diff(
+            old_code.splitlines(),
+            new_code.splitlines(),
+            fromfile=fromfile,
+            tofile=tofile,
+            lineterm="",
+        )
     )
