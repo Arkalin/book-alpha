@@ -10,6 +10,10 @@ experiment or touch market inputs to build or validate the libraries.
 1. Install the project with `.[rag]` into the active Python 3.11 environment.
    Install Poppler (`pdfinfo`, `pdftotext`, `pdftoppm`, `pdftocairo`) for PDFs.
    For scanned PDF input use macOS Vision and the Swift command-line tools.
+   Vision OCR tries Poppler at 180 then 270 DPI. If both attempts fail,
+   a native PDFKit/CoreGraphics 270 DPI render is tried for that physical page.
+   This fallback uses its own cache key and does not invalidate successful
+   Poppler OCR entries.
 2. Copy [the example plan](../configs/rag-build-plan.example.yaml) outside the
    checkout. Fill the exact allowlist and SHA-256 of each authorized source; the
    40-book release needs all 40 entries. Do not include data or run directories.

@@ -23,6 +23,11 @@ from pydantic import BaseModel, ConfigDict, Field
 
 OCR_RULE_VERSION = "vision-v1"
 _HELPER = Path(__file__).resolve().parents[3] / "scripts" / "vision_ocr.swift"
+# The image recognition path is unchanged from vision-v1. Preserve its exact
+# pre-PDFKit cache identity; native rendering has a separate, live helper digest.
+_IMAGE_HELPER_SHA256 = "c08cbef4c6867f8795b1e22eb7853d00d1800d93e8e0cdf3b6d5a254864d958d"
+_NATIVE_DPI = 270
+_NATIVE_WARNING = "Used macOS PDFKit native renderer"
 _MAX_OUTPUT = 64 * 1024 * 1024
 _OCR_STOP: ContextVar[Event | None] = ContextVar("ocr_stop", default=None)
 
@@ -213,19 +218,34 @@ def _vision_page(
     location: Path,
     settings: dict[str, Any],
     stop: Event | None,
+    native_helper_sha256: str,
 ) -> _PageResult:
     _check_cancel(stop)
     attempts = []
     for renderer, dpi in zip(("pdftoppm", "pdftocairo"), settings["render_dpis"], strict=True):
         key = json.dumps([settings, page, renderer, dpi], sort_keys=True).encode()
         attempts.append((renderer, dpi, location / (hashlib.sha256(key).hexdigest() + ".json")))
+    native_key = json.dumps(
+        [settings, page, "pdfkit", _NATIVE_DPI, native_helper_sha256], sort_keys=True
+    ).encode()
+    attempts.append(
+        ("pdfkit", _NATIVE_DPI, location / (hashlib.sha256(native_key).hexdigest() + ".json"))
+    )
+    fallback_warning = {
+        "pdftocairo": "Used alternate high-DPI renderer",
+        "pdfkit": _NATIVE_WARNING,
+    }
     for renderer, _, cached in attempts:
         try:
             row = OCRPage.model_validate_json(cached.read_bytes())
         except (ValueError, FileNotFoundError):
             continue
-        if row.text or renderer == "pdftocairo":
-            warning = "Used cached alternate high-DPI renderer" if renderer == "pdftocairo" else ""
+        if row.text or renderer != "pdftoppm":
+            warning = (
+                "Used cached alternate high-DPI renderer"
+                if renderer == "pdftocairo"
+                else fallback_warning.get(renderer, "")
+            )
             return _PageResult(row.text, warnings=warning, cache_hit=True)
 
     result = _PageResult()
@@ -249,12 +269,10 @@ def _vision_page(
                 cached.with_suffix(".failure").unlink(missing_ok=True)
                 result.text = row.text
                 # Try high DPI for clean blank pages as well as renderer failures.
-                if row.text or renderer == "pdftocairo":
+                if row.text or renderer != "pdftoppm":
                     result.failure = ""
-                    if renderer == "pdftocairo":
-                        result.warnings = "; ".join(
-                            filter(None, (result.warnings, "Used alternate high-DPI renderer"))
-                        )
+                    if fallback := fallback_warning.get(renderer):
+                        result.warnings = "; ".join(filter(None, (result.warnings, fallback)))
                     break
     finally:
         _OCR_STOP.reset(token)
@@ -292,12 +310,13 @@ def load_vision_ocr(
             "vision_revision": revision,
             "languages": languages,
             "rule_version": OCR_RULE_VERSION,
-            "helper_sha256": sha256_file(_HELPER),
+            "helper_sha256": _IMAGE_HELPER_SHA256,
             "render_dpis": [dpi, retry_dpi],
         }
         result = PhysicalPDF(
             ["" for _ in range(count)], _outline(path, count, helper=[binary]), settings=settings
         )
+        native_helper_sha256 = sha256_file(_HELPER)
 
         def collect(page: int, row: _PageResult) -> None:
             result.pages[page - 1] = row.text
@@ -309,7 +328,12 @@ def load_vision_ocr(
 
         if ocr_workers == 1:
             for page in range(1, count + 1):
-                collect(page, _vision_page(path, page, binary, location, settings, None))
+                collect(
+                    page,
+                    _vision_page(
+                        path, page, binary, location, settings, None, native_helper_sha256
+                    ),
+                )
         else:
             stop = Event()
             completed: dict[int, _PageResult] = {}
@@ -324,7 +348,14 @@ def load_vision_ocr(
                 try:
                     for page in range(1, count + 1):
                         future = pool.submit(
-                            _vision_page, path, page, binary, location, settings, stop
+                            _vision_page,
+                            path,
+                            page,
+                            binary,
+                            location,
+                            settings,
+                            stop,
+                            native_helper_sha256,
                         )
                         pending[future] = page
                         if len(pending) == ocr_workers:
@@ -341,6 +372,11 @@ def load_vision_ocr(
 def _recognize(
     path: Path, page: int, image: Path, binary: str, renderer: str, dpi: int, languages: str
 ) -> OCRPage:
+    if renderer == "pdfkit":
+        output, _ = _command(
+            [binary, "recognize-pdf", str(path), str(page), str(dpi), languages], timeout=150
+        )
+        return OCRPage.model_validate_json(output)
     image.unlink(missing_ok=True)
     _, stderr = _command(
         [

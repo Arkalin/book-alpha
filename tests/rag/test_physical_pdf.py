@@ -1,5 +1,7 @@
 """Synthetic physical pages and isolated local OCR verification."""
 
+import hashlib
+import json
 import platform
 import shutil
 import sys
@@ -115,18 +117,81 @@ def test_vision_recovers_only_failed_pages_and_keeps_renderer_diagnostics(tmp_pa
     assert all(p.stat().st_mode & 0o077 == 0 for p in opts["cache_dir"].rglob("*"))
 
 
+def test_native_fallback_reuses_old_cache_keys_without_rerendering(tmp_path, monkeypatch):
+    source = tmp_path / "mock.pdf"
+    source.touch()
+    monkeypatch.setattr(pdf.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(pdf.platform, "mac_ver", lambda: ("15.0", (), ""))
+    monkeypatch.setattr(pdf, "_page_count", lambda _: 3)
+    monkeypatch.setattr(pdf, "_outline", lambda *a, **k: {})
+    monkeypatch.setattr(pdf, "_command", lambda *a, **k: (b"3\n", b""))
+    source_sha = pdf.sha256_file(source)
+    root = pdf.private_cache(tmp_path / "cache")
+    location = pdf.private_cache(root / source_sha)
+    legacy_settings = {
+        "source_sha256": source_sha,
+        "os_version": "15.0",
+        "vision_revision": 3,
+        "languages": "zh-Hans,en-US",
+        "rule_version": "vision-v1",
+        "helper_sha256": "c08cbef4c6867f8795b1e22eb7853d00d1800d93e8e0cdf3b6d5a254864d958d",
+        "render_dpis": [180, 270],
+    }
+    previous = {}
+    for page, renderer, dpi in ((1, "pdftoppm", 180), (2, "pdftocairo", 270)):
+        key = json.dumps([legacy_settings, page, renderer, dpi], sort_keys=True).encode()
+        entry = location / (hashlib.sha256(key).hexdigest() + ".json")
+        pdf.save_private_json(entry, {"text": f"Cached page {page}", "confidence": 0.8})
+        previous[entry] = (entry.read_bytes(), entry.stat().st_mtime_ns)
+    attempted = []
+
+    def recognize(path, page, image, binary, renderer, dpi, languages):
+        assert page == 3 and languages == "zh-Hans,en-US"
+        attempted.append((renderer, dpi))
+        if renderer != "pdfkit":
+            raise ValueError("JBIG2 renderer diagnostic")
+        return pdf.OCRPage(text="Native page 3", confidence=0.9)
+
+    monkeypatch.setattr(pdf, "_recognize", recognize)
+    opts = {"cache_dir": root, "languages": "zh-Hans,en-US", "ocr_workers": 2}
+    first = pdf.load_vision_ocr(source, **opts)
+    assert first.pages == ["Cached page 1", "Cached page 2", "Native page 3"]
+    assert attempted == [("pdftoppm", 180), ("pdftocairo", 270), ("pdfkit", 270)]
+    assert first.cache_hits == 2 and first.failed_pages == {}
+    assert first.warnings[3].count("JBIG2") == 2
+    assert first.warnings[3].endswith("Used macOS PDFKit native renderer")
+    attempted.clear()
+    replayed = pdf.load_vision_ocr(source, **opts)
+    assert replayed.cache_hits == 3 and replayed.pages == first.pages and not attempted
+    assert replayed.warnings[3] == "Used macOS PDFKit native renderer"
+    assert all((p.read_bytes(), p.stat().st_mtime_ns) == prior for p, prior in previous.items())
+
+
 @pytest.mark.skipif(
     platform.system() != "Darwin"
     or not all(shutil.which(tool) for tool in ("swiftc", "pdfinfo", "pdftoppm", "pdftocairo")),
     reason="requires native macOS Vision/Swift and Poppler",
 )
-def test_real_vision_ocr_on_synthetic_two_page_pdf(tmp_path):
+@pytest.mark.parametrize("force_native", [False, True])
+def test_real_vision_ocr_on_synthetic_two_page_pdf(tmp_path, monkeypatch, force_native):
     source = tmp_path / "synthetic.pdf"
     make_pdf(source, [["Synthesized receipt"], ["Artificial inventory"]])
+    if force_native:
+        command = pdf._command
+
+        def fail_poppler(argv, **kwargs):
+            if argv[0] in {"pdftoppm", "pdftocairo"}:
+                return b"", b"JBIG2 synthetic diagnostic"
+            return command(argv, **kwargs)
+
+        monkeypatch.setattr(pdf, "_command", fail_poppler)
     options = {"cache_dir": tmp_path / "cache", "languages": "en-US"}
     initial = pdf.load_vision_ocr(source, **options, ocr_workers=2)
     assert not initial.failed_pages and initial.cache_hits == 0
     assert "receipt" in initial.pages[0].lower() and "inventory" in initial.pages[1].lower()
+    if force_native:
+        assert initial.warnings.keys() == {1, 2}
+        assert all("PDFKit native renderer" in warning for warning in initial.warnings.values())
     cached = pdf.load_vision_ocr(source, **options)
     assert cached.cache_hits == 2 and cached.pages == initial.pages
 
