@@ -661,6 +661,7 @@ def test_diagnostician_full_view_binds_tools_by_config(
         "novelty",
         "fitness",
         "gate",
+        "evidence",
         "signal_sign",
         "sign_flipped",
         "summary",
