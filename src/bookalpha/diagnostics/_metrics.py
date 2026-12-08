@@ -36,10 +36,14 @@ def daily_corr(
         keys = [paired.index.get_level_values("datetime"), group.loc[paired.index]]
     if paired.empty:
         return pd.Series(dtype=float)
-    groups = paired.groupby(keys)
     if rank:
-        paired = groups.rank(method="average")
-        groups = paired.groupby(keys)
+        paired = paired.groupby(keys).rank(method="average")
+    else:
+        # Pearson is scale invariant. Bound intermediate sums for very large or small inputs.
+        paired = paired.astype(float)
+        scales = paired.abs().groupby(keys).transform("max")
+        paired = paired / scales.replace(0, 1)
+    groups = paired.groupby(keys)
     centered = paired - groups.transform("mean")
     products = (
         pd.DataFrame(
@@ -247,16 +251,25 @@ def turnover_cost(
         annual_n, sharpe_n = _performance(net)
     fields = ["next_open_limit_up", "next_open_limit_down", "next_open_suspended"]
     tradable = None
+    limit_ic_loss = None
     if set(fields) <= set(frame.columns):
         states = frame[fields]
-        if all(pd.api.types.is_bool_dtype(states[f]) and states[f].notna().all() for f in fields):
-            usable = ~states.any(axis=1)
+        if all(pd.api.types.is_bool_dtype(states[f]) for f in fields):
+            known = states.notna().all(axis=1)
+            usable = known & ~states.fillna(False).any(axis=1)
+            primary_label = labels[config.base.labels.primary_horizon]
             # Primary-horizon IC filtered by entry flags; this does not imply exit fills.
-            tradable = mean(
-                daily_corr(
-                    signal.where(usable), labels[config.base.labels.primary_horizon], rank=True
-                )
-            )
+            tradable_daily = daily_corr(signal.where(usable), primary_label, rank=True)
+            tradable = mean(tradable_daily)
+            raw_daily = primary_ranks
+            if not known.all():
+                notes.append("Unknown next-open matching flags excluded from tradability metrics")
+                raw_daily = daily_corr(signal.where(known), primary_label, rank=True)
+            baseline = mean(raw_daily.reindex(tradable_daily.index))
+            if tradable is not None and baseline is not None:
+                limit_ic_loss = baseline - tradable
+            else:
+                notes.append("No comparable next-open cross sections for limit IC loss")
         else:
             notes.append("Missing valid next-open boolean matching flags")
     else:
@@ -275,26 +288,26 @@ def turnover_cost(
         if sharpe_g is not None and sharpe_n is not None
         else None,
         tradable_rank_ic=tradable,
-        limit_ic_loss=(mean(primary_ranks) or 0) - tradable if tradable is not None else None,
+        limit_ic_loss=limit_ic_loss,
     )
 
 
 def _quantiles(
     signal: pd.Series, label: pd.Series, q: int
 ) -> tuple[dict[str, float], float | None]:
-    paired = (
-        pd.concat([signal.rename("s"), label.rename("y")], axis=1)
-        .replace([np.inf, -np.inf], np.nan)
-        .dropna()
-    )
+    finite_labels = label.replace([np.inf, -np.inf], np.nan)
+    benchmark = finite_labels.groupby(level="datetime").mean()
+    paired = pd.concat(
+        [signal.replace([np.inf, -np.inf], np.nan).rename("s"), finite_labels.rename("y")], axis=1
+    ).dropna()
     observations = []
-    for _, group in paired.groupby(level="datetime"):
+    for day, group in paired.groupby(level="datetime"):
         if len(group) < q or group.s.nunique() < q:
             continue
         buckets = pd.qcut(group.s, q, labels=False, duplicates="drop")
         if buckets.nunique() != q:
             continue
-        observations.append((group.y - group.y.mean()).groupby(buckets).mean())
+        observations.append((group.y - benchmark.loc[day]).groupby(buckets).mean())
     if not observations:
         return {}, None
     returns = pd.concat(observations, axis=1).mean(axis=1).sort_index()

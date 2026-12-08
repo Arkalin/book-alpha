@@ -116,6 +116,9 @@ class FactorEvaluator:
         )
         if not (train | valid).all() or not train.any() or not valid.any():
             raise ValueError("Panel must contain only nonempty Train and Valid ranges")
+        calendar = pd.DatetimeIndex(df.attrs.get("trading_calendar", dates.unique())).sort_values()
+        if calendar.hasnans or not calendar.is_unique or not dates.isin(calendar).all():
+            raise ValueError("Trading calendar must contain every observation date exactly once")
         horizons = config.base.labels.diagnostic_horizons
         if not set(horizons) <= set(labels):
             raise ValueError("Missing required label horizon")
@@ -128,15 +131,17 @@ class FactorEvaluator:
         ]:
             _aligned(signal, _numeric(values))
         split_inputs = {}
-        for name, mask in [("train", train), ("valid", valid)]:
+        for name, mask, period in [("train", train, splits.train), ("valid", valid, splits.valid)]:
             frame = df.loc[mask]
+            sessions = calendar[
+                (calendar >= pd.Timestamp(period.start_date))
+                & (calendar <= pd.Timestamp(period.end_date))
+            ]
             safe = {}
             for h in horizons:
-                values = _numeric(labels[h]).loc[mask].copy()
-                # Defend again even if M1 supplied finite, cross-boundary labels.
-                tail = frame.groupby(level="instrument").tail(h + 1).index
-                values.loc[tail] = np.nan
-                safe[h] = values
+                values = _numeric(labels[h]).loc[mask]
+                # Labels mature after h+1 exchange sessions, even if the security leaves the pool.
+                safe[h] = values.mask(dates[mask].isin(sessions[-(h + 1) :]))
             split_inputs[name] = (frame, safe)
         primary = config.base.labels.primary_horizon
         means = {
