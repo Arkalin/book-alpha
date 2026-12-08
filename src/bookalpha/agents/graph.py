@@ -48,6 +48,7 @@ from .memory import (
     save_manifest,
     update_chapter_coverage,
 )
+from .prompts import snapshot_prompts
 from .roles import run_coder, run_critic, run_diagnostician, run_researcher
 from .services import EvolutionServices, default_evolution_services
 from .state import (
@@ -1156,6 +1157,7 @@ def _run_locked_evolution_loop(
         manifest, snapshot = _load_resume_metadata(config, run_dir, exp_id)
         if manifest.status == "completed" and manifest.evaluated >= budget:
             return run_dir
+        snapshot_prompts(run_dir, resume=True)
     elif run_dir.exists():
         raise FileExistsError(f"Run directory already exists: {run_dir}")
 
@@ -1170,6 +1172,7 @@ def _run_locked_evolution_loop(
     consecutive_non_evaluated = 0
     if manifest is None:
         run_dir.mkdir(parents=True, exist_ok=False)
+        snapshot_prompts(run_dir, resume=False)
         if index_version is not None:
             from bookalpha.rag.index import save_run_index_version
 

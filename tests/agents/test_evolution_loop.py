@@ -446,6 +446,17 @@ def test_live_demo_completes_one_seed_with_the_requested_topic(offline: OfflineR
     assert memory.load_events(run_dir)[-1].stage == "finish"
 
 
+def test_resume_does_not_mix_prompt_versions(offline: OfflineRun) -> None:
+    config = offline.config(budget=1)
+    offline.script(codes=[factors.SCALED], scores=[(0.8, True, 1)])
+    run_dir = graph.run_evolution_loop(config, exp_id=EXP_ID)
+    (run_dir / "prompts/v1/critic.md").write_text("Different instructions", encoding="utf-8")
+    config.evolution.budget += 1
+    with pytest.raises(ValueError, match="changed prompt critic"):
+        graph.run_evolution_loop(config, exp_id=EXP_ID, resume=True)
+    assert offline.role_calls("researcher").call_count == 1
+
+
 def test_no_evolution_ends_each_seed_after_one_evaluation(offline: OfflineRun) -> None:
     config = offline.config("no_evolution")
     assert config.evolution.max_iter_per_seed == 1
