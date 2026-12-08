@@ -425,6 +425,11 @@ _METHOD_COMPLEMENT = re.compile(
 _TARGET_MODIFIER = re.compile(
     r"\b(?:relative to|versus|vs\.?|compared (?:to|with))\b|相比|相对于", re.I
 )
+_TARGET_CLAUSE = re.compile(
+    r"\b(?:as|if|unless)\b|(?:将|可能|就|则)?(?:会|能|可以)(?=提高|降低|影响|预测|反映)|"
+    r"(?<=时)(?:将|就|则|会)",
+    re.I,
+)
 _COMPARISON_TABLE = re.compile(
     r"\b(?:price|volume|breadth|indicator)\s{2,}(?:interpretation|signal|reading)\b|"
     r"\b(?:rising|falling|unchanged)\s+(?:breadth|volume|price)\b.*"
@@ -537,7 +542,12 @@ def _orientation(text: str, start: int, s: Match, v: Match, o: Match) -> int:
         before, after = gap(s, v), gap(v, o)
         # Relative clauses attach only to the immediately preceding typed noun.
         before = re.sub(r"^\s*,\s*which\s+|^\s*，其", "", before, flags=re.I)
-        if not _short_gap(before) or not _short_gap(after) or _TARGET_MODIFIER.search(after):
+        if (
+            not _short_gap(before)
+            or not _short_gap(after)
+            or _TARGET_MODIFIER.search(after)
+            or _TARGET_CLAUSE.search(after)
+        ):
             return 0
         if _PASSIVE_AFTER.match(after) and v.key != "sort":
             return 0
@@ -688,11 +698,7 @@ def _arguments(
                 if not orientation:
                     continue
                 # Do not skip over the actual argument of a different intervening verb.
-                if any(
-                    v.start < other.start < o.start
-                    and not _subject_gap(text[v.end - start : other.start - start])
-                    for other in verbs
-                ):
+                if any(v.end <= other.start < o.start for other in verbs):
                     continue
                 negation = _NEGATION.search(
                     text[max(0, s.end - start, v.start - start - 20) : v.start - start]

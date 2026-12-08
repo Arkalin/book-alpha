@@ -611,10 +611,10 @@ CONCEPTS = {
             "fit to sample noise",
             "对样本噪声的拟合",
             "strategy_trials",
-            r"over[- ]?fit\w*|curve[- ]fitt\w*|in[- ]sample optimiz\w*|"
+            r"(?:risk of )?over[- ]?fit\w*|curve[- ]fitt\w*|in[- ]sample optimiz\w*|"
             r"parameter (?:search|optimiz\w*|sensitivity|stability)|"
             r"on[- ]sample (?:fitting|optimiz\w*)",
-            "过拟合|曲线拟合|参数(?:搜索|寻优|敏感性|稳定性)|样本内优化",
+            "过拟合(?:风险)?|曲线拟合|参数(?:搜索|寻优|敏感性|稳定性)|样本内优化",
             "test",
         ),
         "features": t(
@@ -706,8 +706,8 @@ OUTCOMES = {
         "收益(?:率)?|回报|获利",
     ),
     "strategy_return": t(
-        "returns earned by the specified rules",
-        "按指定规则取得的业绩",
+        "the return series of the specified strategy",
+        "所述策略的收益序列",
         "portfolio_returns close",
         r"(?:simulated |hypothetical |backtested )?(?:series of )?"
         r"(?:trading |strategy |portfolio )returns?",
