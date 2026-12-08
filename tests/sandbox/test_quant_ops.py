@@ -1,0 +1,141 @@
+"""Hand-computed examples and invariants for the complete operator interface."""
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from bookalpha.sandbox import quant_ops as q
+
+
+def panel(a, b=None):
+    b = b if b is not None else [10 * x for x in a]
+    idx = pd.MultiIndex.from_product(
+        [pd.date_range("2020-01-01", periods=len(a)), ["A", "B"]],
+        names=["datetime", "instrument"],
+    )
+    return pd.Series(np.column_stack([a, b]).ravel(), index=idx, dtype=float)
+
+
+def test_validation():
+    s = panel([1, 2, 3])
+    for w in (-1, 0, True, 1.5):
+        with pytest.raises(ValueError):
+            q.ts_mean(s, w)
+    for d in (-1, True, 1.5):
+        with pytest.raises(ValueError):
+            q.ts_delay(s, d)
+    for wrong in (s.iloc[::-1], pd.concat([s, s]), s.reset_index(drop=True)):
+        with pytest.raises(ValueError):
+            q.cs_rank(wrong)
+    with pytest.raises(ValueError, match="Misaligned"):
+        q.ts_corr(s, s.iloc[1:], 2)
+    assert q.ts_mean(panel([1, np.inf, 3]), 2).isna().all()
+
+
+def test_trailing_and_ties():
+    s = panel([1, 2, 2, 4])
+    assert q.ts_mean(s, 3).xs("A", level="instrument").iloc[-1] == pytest.approx(8 / 3)
+    assert q.ts_std(s, 3).xs("A", level="instrument").iloc[-1] == pytest.approx(np.sqrt(4 / 3))
+    assert q.ts_rank(s, 3).xs("A", level="instrument").iloc[2] == pytest.approx(2.5 / 3)
+    assert q.ts_delay(s, 0).equals(s)
+    assert (q.ts_delta(s, 0) == 0).all()
+    assert q.ts_delay(s, 1).iloc[:2].isna().all()
+    assert q.ts_mean(s, 3).iloc[:4].isna().all()
+    assert q.ts_mean(s, 2).index.equals(s.index)
+    assert q.ts_zscore(panel([2, 2, 2]), 2).isna().all()
+
+
+def test_pairs():
+    s = panel([1, 2, 4, 8])
+    y = 2 * s + 3
+    valid = q.ts_beta(y, s, 3).dropna()
+    assert np.allclose(valid, 2)
+    assert np.allclose(q.ts_ols_resid(y, s, 3).dropna(), 0, atol=1e-12)
+    assert np.allclose(q.ts_corr(s, y, 3).dropna(), 1)
+    assert q.ts_cov(s, y, 3).xs("A", level="instrument").iloc[2] == pytest.approx(14 / 3)
+    assert q.ts_beta(s, s * 0 + 1, 2).isna().all()
+
+
+def test_shape_and_extrema():
+    s = panel([1, 2, 3, 4])
+    assert q.ts_skew(s, 4).iloc[-1] == pytest.approx(0)
+    assert q.ts_kurt(s, 4).iloc[-1] == pytest.approx(-1.2)
+    assert q.ts_skew(s, 2).isna().all()
+    assert q.ts_kurt(s, 3).isna().all()
+    assert q.ts_kurt(s * 0 + 2, 4).isna().all()
+    tied = panel([5, 2, 5])
+    assert q.ts_argmax(tied, 3).iloc[-1] == 2
+    assert q.ts_min(tied, 3).iloc[-1] == 20
+    assert q.ts_max(tied, 3).iloc[-1] == 50
+
+
+def test_weighting_and_frac():
+    s = panel([1, 2, 3, 4])
+    assert q.ts_decay_linear(s, 3).xs("A", level="instrument").iloc[2] == pytest.approx(14 / 6)
+    assert q.ts_ema(s, 3).xs("A", level="instrument").iloc[2] == pytest.approx(2.25)
+    gaps = panel([1, 2, np.nan, 3, 4, 5])
+    assert q.ts_ema(gaps, 2).xs("A", level="instrument").iloc[3:4].isna().all()
+    assert q.ts_ema(gaps, 2).xs("A", level="instrument").iloc[4] == pytest.approx(11 / 3)
+    assert q.frac_diff(s, 0, 3).equals(s)
+    assert q.frac_diff(s, 1, 2).xs("A", level="instrument").iloc[-1] == 1
+    assert q.frac_diff(s, 0.5, 3).xs("A", level="instrument").iloc[2] == pytest.approx(1.875)
+    for d in (-1, np.nan, True):
+        with pytest.raises(ValueError):
+            q.frac_diff(s, d, 2)
+
+
+def test_cross_sections():
+    s = panel([1, 2], [3, 6])
+    assert q.cs_rank(s).tolist() == [0.5, 1, 0.5, 1]
+    assert q.cs_demean(s).tolist() == [-1, 1, -2, 2]
+    assert q.cs_zscore(s).tolist() == [-1, 1, -1, 1]
+    assert q.cs_zscore(s * 0 + 1).isna().all()
+    singleton = s.iloc[::2]
+    assert (q.cs_rank(singleton) == 1).all()
+    assert q.cs_zscore(singleton).isna().all()
+    industry = pd.Series(["X", "Y"] * 2, index=s.index)
+    assert (q.cs_group_demean(s, industry) == 0).all()
+    assert (q.cs_group_rank(s, industry) == 1).all()
+    assert q.cs_winsorize_mad(s, 0.1).max() < s.max()
+    assert q.cs_winsorize_mad(s * 0 + 1).equals(s * 0 + 1)
+
+
+def test_weights_and_regression():
+    s = panel([1, 2], [3, 6])
+    w = pd.Series([1.0, 3.0] * 2, index=s.index)
+    assert q.cs_weighted_mean(s, w).tolist() == [2.5, 2.5, 5, 5]
+    industry = pd.Series("I", index=s.index)
+    assert q.cs_group_weighted_mean(s, industry, w).equals(q.cs_weighted_mean(s, w))
+    assert q.cs_weighted_mean(s, w * 0).isna().all()
+    with pytest.raises(ValueError, match="Negative"):
+        q.cs_weighted_mean(s, -w)
+    w.iloc[0] = np.nan
+    assert np.isnan(q.cs_weighted_mean(s, w).iloc[0])
+    assert q.cs_weighted_mean(s, w).iloc[1] == 3
+    assert np.allclose(q.cs_resid(3 * s + 2, s), 0)
+    assert np.allclose(q.cs_neutralize(3 * s + 2, industry, s, [s, s]), 0)
+    missing = s.copy()
+    missing.iloc[0] = np.nan
+    assert np.isnan(q.cs_neutralize(s, industry, missing).iloc[0])
+    with pytest.raises(ValueError, match="Misaligned"):
+        q.cs_neutralize(s, industry, s, pd.DataFrame({"bad": s.iloc[1:]}))
+
+
+@pytest.mark.parametrize("name", q.TS_OPERATORS)
+def test_every_temporal_operator_is_prefix_invariant(name):
+    s = panel([1, 3, 2, 6, 4, 9, 5, 8])
+    fn = getattr(q, name)
+
+    def call(values):
+        if name in ("ts_corr", "ts_cov", "ts_beta", "ts_ols_resid"):
+            return fn(values, values * 2 + 1, 3)
+        if name == "frac_diff":
+            return fn(values, 0.4, 3)
+        return fn(values, 2 if name in ("ts_delay", "ts_delta") else 3)
+
+    original = call(s)
+    prefix = s.iloc[:10]
+    assert np.allclose(call(prefix), original.loc[prefix.index], equal_nan=True)
+    changed = s.copy()
+    changed.iloc[10:] *= 100
+    assert np.allclose(call(changed).loc[prefix.index], original.loc[prefix.index], equal_nan=True)
