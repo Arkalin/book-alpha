@@ -35,6 +35,8 @@ python scripts/export_report.py --runs-dir tests/fixtures/runs --mock-only --out
 ## 指标口径
 
 - 比较四组时先检查 Experiments 表中预算、实际评估数和组名。总入池率为已入池节点数除以获得 Valid 反馈的节点数。分推导类型同时列出其在全部候选中的占比、按候选和按已评估节点的入池率。零分母留空。
-- Performance 保留股票池、合成方式、分段和 M1 的原始指标。Coverage 列出两池各合成口径的到货状态。Robustness 保留 M1 的 BH-FDR 和 DSR；候选级 Test RankIC 在 v1 没有对应字段，不能由组合 RankIC 推断。
+- Performance 保留股票池、合成方式、分段和 M1 的原始指标。Coverage 列出两池各合成口径的到货状态。Robustness 保留 M1 的 BH-FDR 和 DSR。
+- Test factors 仅列冻结入池节点。每个股票池分别用该池的主期限远期开盘标签，计算已按历史方向定向的因子日度 RankIC，再对有效交易日等权平均。Test derivations 按推导类型汇总，`n_factors` 是有可计算 Test RankIC 的入池因子数，各因子等权。老报告缺少这些字段时为 N/A；不会为补数重开 Test，也不会从组合 RankIC 推断。
+- Model importance / Auto factor importance 展示自研因子的 Gain 与绝对 SHAP 贡献占比和在全体特征中的排名。SHAP 只用主池 Valid 中标签有限且至少有一个特征值的样本，按实验随机种子等概率无放回最多取 2,048 行；对每特征取 TreeSHAP 绝对值均值，不计入基准项。迁移池使用同一模型和解释样本，不使用迁移池或 Test 拟合解释。
 - Stress windows 分别取 2024-01-01 至 02-29、09-01 至 09-30（含边界）。报告该窗口内实际交易观测数与算术平均单日超额收益、换手；M1 提供的命名子区间指标另表展示。
 - Originality 保留每个节点的 Alpha158 相关性和可得的 AST 距离。Critic 拒绝原因占比以全部明确拒绝的审查为分母。Cases 记录节点、父节点、机制或修正、原始来源（书名、页码、chunk ID）、实际检索引用（含修正依据）、门控结果对应的最终状态与 Valid RankIC。样例的数值仅用于演示。

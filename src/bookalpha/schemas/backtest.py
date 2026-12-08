@@ -6,7 +6,7 @@ from datetime import date
 from enum import Enum
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, PositiveInt, model_validator
 
 from .common import SplitMode
 
@@ -37,6 +37,28 @@ class PeriodMetrics(BaseModel):
     excess_max_drawdown: float | None = None
     calmar: float | None = None
     daily_turnover: float | None = None
+
+
+class FactorRankIC(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    rank_ic: float | None = Field(ge=-1, le=1)
+    trading_days: NonNegativeInt
+
+    @model_validator(mode="after")
+    def check_sample(self) -> FactorRankIC:
+        if (self.rank_ic is None) != (self.trading_days == 0):
+            raise ValueError("RankIC must be available exactly when its sample is nonempty")
+        return self
+
+
+class TestFactorRanks(BaseModel):
+    """Stored in the existing metadata envelope of each finalized backtest."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    primary_horizon: PositiveInt
+    factors: dict[str, FactorRankIC]
 
 
 class RobustnessMetrics(BaseModel):

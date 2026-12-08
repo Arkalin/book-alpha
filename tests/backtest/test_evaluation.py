@@ -5,6 +5,7 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import Mock
 
+import pandas as pd
 import pytest
 from scripts.evaluate_test import main
 from tests.data.sample import make_sample
@@ -53,10 +54,35 @@ def test_transfer_evaluation_and_replay(tmp_path, monkeypatch, universes):
     run, cfg = _run(tmp_path)
     cfg.config_frozen = True
     save_config_snapshot(cfg, run / "config_snapshot.yaml")
+    # Make transfer membership different on the synthetic Test sample and freeze the sign.
+    membership_path = Path(cfg.base.paths.data_dir) / "raw_market" / "constituents.csv"
+    membership = pd.read_csv(membership_path)
+    membership.loc[
+        membership.universe.eq("csi500") & membership.instrument.eq("SH600001"), "end_date"
+    ] = cfg.base.splits.valid.end_date.isoformat()
+    membership.to_csv(membership_path, index=False)
+    nodes_path = run / "evolution_tree.jsonl"
+    nodes = [json.loads(line) for line in nodes_path.read_text().splitlines()]
+    accepted = next(node for node in nodes if node["status"] == "ACCEPTED")
+    accepted["diagnosis"].update(signal_sign=-1, sign_flipped=True)
+    nodes_path.write_text("".join(json.dumps(node) + "\n" for node in nodes))
     prepare_qlib_dataset(cfg.base)
     # Substitute only the upstream M3 service. The data, synthesis, exchange and CLI are real.
     monkeypatch.setattr(evaluation, "execute_factor_in_sandbox", factors.execute_factor_in_sandbox)
-    synthesis_labels = Mock(wraps=evaluation.load_forward_returns)
+    real_labels = evaluation.load_forward_returns
+    heldout_ranks = {}
+
+    def capture_labels(config, *, market, universe, horizons, mode=SplitMode.EVOLUTION):
+        labels = real_labels(config, market=market, universe=universe, horizons=horizons, mode=mode)
+        if mode == SplitMode.TEST:
+            signed = -(market.close - market.vwap) / market.open
+            paired = pd.concat({"x": signed, "y": labels[horizons[0]]}, axis=1).dropna()
+            daily = [p.x.corr(p.y, method="spearman") for _, p in paired.groupby(level=0)]
+            observed = pd.Series(daily, dtype=float).dropna()
+            heldout_ranks[universe] = (float(observed.mean()), len(observed))
+        return labels
+
+    synthesis_labels = Mock(side_effect=capture_labels)
     monkeypatch.setattr(evaluation, "load_forward_returns", synthesis_labels)
     args = ["--runs-dir", str(run.parent), "--exp-id", run.name, "--universes", *universes]
     assert main(args) == 0
@@ -65,7 +91,8 @@ def test_transfer_evaluation_and_replay(tmp_path, monkeypatch, universes):
         for call in synthesis_labels.call_args_list
         if call.kwargs.get("mode") == SplitMode.TEST
     ]
-    assert heldout_calls == ["csi300"]
+    assert heldout_calls == ["csi300", "csi500"]
+    assert heldout_ranks["csi300"] != heldout_ranks["csi500"]
     paths = list((run / "backtest").glob("*.json"))
     assert len(paths) == len(universes) * len(SynthesisMode)
     reports = [BacktestSummary.model_validate_json(path.read_bytes()) for path in paths]
@@ -75,6 +102,13 @@ def test_transfer_evaluation_and_replay(tmp_path, monkeypatch, universes):
         assert result.robustness.total_evaluated == 2
         assert result.robustness.accepted_count == 1
         assert result.robustness.bh_fdr_significant_ratio is not None
+        measured = result.metadata["test_factor_rank_ic"]
+        assert measured["primary_horizon"] == cfg.base.labels.primary_horizon
+        assert list(measured["factors"]) == [accepted["node_id"]]
+        metric = measured["factors"][accepted["node_id"]]
+        mean, count = heldout_ranks[result.universe]
+        assert metric["rank_ic"] == pytest.approx(mean)
+        assert metric["trading_days"] == count > 0
         if result.synthesis_mode == SynthesisMode.ROLLING_ICIR:
             assert result.metadata["icir_weight_protocol"] == "daily_matured_primary_rank_icir"
             assert (result.metadata["icir_window"], result.metadata["icir_lag"]) == (120, 6)
@@ -82,6 +116,10 @@ def test_transfer_evaluation_and_replay(tmp_path, monkeypatch, universes):
         results = [rep for rep in reports if rep.synthesis_mode == mode]
         assert {rep.universe for rep in results} == set(universes)
         assert all(rep.feature_importance == results[0].feature_importance for rep in results)
+        assert all(
+            rep.metadata.get("mean_abs_shap") == results[0].metadata.get("mean_abs_shap")
+            for rep in results
+        )
     monkeypatch.setattr(evaluation, "_backtests", lambda *args: pytest.fail("Reopened Test"))
     paths[0].unlink()
     assert main(args) == 0 and paths[0].exists()

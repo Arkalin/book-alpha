@@ -36,7 +36,9 @@ from bookalpha.schemas import (
     SplitMode,
     SynthesisMode,
 )
+from bookalpha.schemas.backtest import FactorRankIC, TestFactorRanks
 
+from .metrics import daily_rank_ic
 from .runner import run_qlib_backtest
 from .stats import compute_bh_fdr, compute_deflated_sharpe_ratio
 from .synthesis import ICIR_PROTOCOL, fit_synthesis
@@ -173,6 +175,18 @@ def _test_inputs(
     return market, {n.node_id: _factor(n, context, cfg).loc[market.index] for n in pool}
 
 
+def _test_rank_ic(
+    factors: Mapping[str, pd.Series], labels: pd.Series, horizon: int
+) -> TestFactorRanks:
+    ranks = {}
+    for node_id, signed_factor in factors.items():
+        daily = daily_rank_ic(signed_factor, labels)
+        ranks[node_id] = FactorRankIC(
+            rank_ic=float(daily.mean()) if not daily.empty else None, trading_days=len(daily)
+        )
+    return TestFactorRanks(primary_horizon=horizon, factors=ranks)
+
+
 def _backtests(
     manifest: RunManifest,
     cfg: ExperimentConfig,
@@ -216,17 +230,18 @@ def _backtests(
 
     # Weights come from the primary pool even when only transfer results are requested.
     primary_test = None
+    primary_test_labels = None
     test_models = models.copy()
     if pool:
         with frozen_test_access():
             primary_test = _test_inputs(primary, source, pool, cfg)
             primary_market, primary_factors = primary_test
-            test_labels = load_forward_returns(
+            primary_test_labels = load_forward_returns(
                 cfg.base, universe=primary, mode=SplitMode.TEST, horizons=[h], market=primary_market
             )[h]
             test_models[SynthesisMode.ROLLING_ICIR] = models[
                 SynthesisMode.ROLLING_ICIR
-            ].with_test_weights(primary_factors, test_labels, market=primary_market)
+            ].with_test_weights(primary_factors, primary_test_labels, market=primary_market)
 
     for universe in universes:
         history = source if universe == primary else load_market_data(cfg.base, universe=universe)
@@ -250,6 +265,15 @@ def _backtests(
                 if universe == primary and primary_test is not None
                 else _test_inputs(universe, history, pool, cfg)
             )
+            test_factor_ranks = TestFactorRanks(primary_horizon=h, factors={})
+            if held_factors:
+                # Reporting must not use primary-pool outcomes for the transfer pool.
+                test_labels = primary_test_labels if universe == primary else None
+                if test_labels is None:
+                    test_labels = load_forward_returns(
+                        cfg.base, universe=universe, mode=SplitMode.TEST, horizons=[h], market=test
+                    )[h]
+                test_factor_ranks = _test_rank_ic(held_factors, test_labels, h)
             held_alpha = load_alpha158(cfg.base, universe=universe, mode=SplitMode.TEST)
             for mode, model in test_models.items():
                 signal = model.predict(
@@ -270,6 +294,7 @@ def _backtests(
                 full.daily.extend(held.daily)
                 full.metadata.update(
                     fit_universe=primary,
+                    test_factor_rank_ic=test_factor_ranks.model_dump(mode="json"),
                     bh_fdr_sample="primary Valid, all diagnosed candidates",
                     dsr_sample="Test daily net returns; Gaussian-null trial Sharpe variance",
                     dsr_trials=1 if mode == SynthesisMode.ALPHA158_BASELINE else manifest.evaluated,

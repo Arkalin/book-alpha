@@ -26,8 +26,19 @@ def _cross_sectional_corr(pairs: pd.DataFrame) -> pd.Series:
     return covariance.div(scale.where(scale > 0))
 
 
+def _score_pairs(scores: pd.Series, labels: pd.Series) -> pd.DataFrame:
+    pairs = pd.concat({"score": scores, "label": labels}, axis=1).astype("float64")
+    return pairs.replace([np.inf, -np.inf], np.nan).dropna()
+
+
+def daily_rank_ic(scores: pd.Series, labels: pd.Series) -> pd.Series:
+    """Return each available daily cross-sectional Spearman correlation."""
+    ranks = _score_pairs(scores, labels).groupby(level="datetime").rank()
+    return _cross_sectional_corr(ranks).dropna().clip(-1.0, 1.0)
+
+
 def factor_metrics(scores: pd.Series, labels: pd.Series, horizon: int) -> dict[str, float | None]:
-    pairs = pd.concat({"score": scores, "label": labels}, axis=1).dropna().astype("float64")
+    pairs = _score_pairs(scores, labels)
     ranks = pairs.groupby(level="datetime").rank()
     ic = _cross_sectional_corr(pairs)
     rank_ic = _cross_sectional_corr(ranks)

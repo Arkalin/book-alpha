@@ -2,7 +2,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from bookalpha.backtest.synthesis import fit_synthesis, synthesize_factors
+from bookalpha.backtest.synthesis import _shap_importance, fit_synthesis, synthesize_factors
 from bookalpha.config import SplitsConfig, load_backtest_config
 from bookalpha.schemas import SynthesisMode
 
@@ -206,5 +206,39 @@ def test_real_qlib_tree_on_held_out_rows(panel, tmp_path, monkeypatch, mode):
     assert set(predicted.attrs["feature_importance"]) == set(fitted.columns)
     assert 0 <= fitted.metadata["auto_gain_share"] <= 1
     assert set(fitted.metadata["auto_gain_ranks"]) == set(auto)
+    assert set(fitted.metadata["mean_abs_shap"]) == set(fitted.columns)
+    assert set(fitted.metadata["auto_shap_ranks"]) == set(auto)
+    assert 0 <= fitted.metadata["auto_shap_share"] <= 1
+    sample = fitted.metadata["shap_sample"]
+    assert sample["split"] == "valid"
+    assert sample["start_date"] == str(splits.valid.start_date)
+    assert sample["end_date"] == str(splits.valid.end_date)
+    assert sample["population_rows"] == sample["sample_rows"] == 160
     with pytest.raises(ValueError, match="Test"):
         fit_synthesis(auto, labels, mode=mode, config=config, splits=splits, alpha158=alpha)
+
+
+def test_shap_is_bounded_deterministic_and_excludes_expected_value(monkeypatch):
+    monkeypatch.setattr("bookalpha.backtest.synthesis._SHAP_SAMPLE_LIMIT", 4)
+    frame = pd.DataFrame({"alpha": np.arange(30), "auto": np.arange(30)})
+    valid = (frame.alpha >= 10) & (frame.alpha < 20) & (frame.alpha % 2 == 0)
+
+    class Booster:
+        def predict(self, features, *, pred_contrib):
+            assert pred_contrib
+            self.sample = features
+            # Mixed signs must not cancel; the last, huge column is the intercept.
+            return np.array([[-3, 12, 1000], [3, -12, 1000], [-3, 12, 1000], [3, -12, 1000]])
+
+    model = Booster()
+    args = (model, frame, valid.to_numpy(), ("2021-01-01", "2021-12-31"), ("auto",), 42)
+    first = _shap_importance(*args)
+    sampled = model.sample.copy()
+    assert len(sampled) == 4 and set(sampled[:, 0]).issubset(frame.alpha[valid])
+    assert _shap_importance(*args) == first
+    np.testing.assert_array_equal(model.sample, sampled)
+    assert first["shap_sample"]["sample_rows"] == 4
+    assert first["shap_sample"]["population_rows"] == 5
+    assert first["mean_abs_shap"] == {"alpha": 3.0, "auto": 12.0}
+    assert first["auto_shap_ranks"] == {"auto": 1}
+    assert first["auto_shap_share"] == pytest.approx(0.8)

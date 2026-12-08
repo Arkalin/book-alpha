@@ -17,6 +17,7 @@ from bookalpha.schemas import SynthesisMode
 _LINEAR = {SynthesisMode.EQUAL_WEIGHT, SynthesisMode.ROLLING_ICIR}
 _WITH_ALPHA = {SynthesisMode.ALPHA158_BASELINE, SynthesisMode.ALPHA158_INCREMENTAL}
 ICIR_PROTOCOL = "daily_matured_primary_rank_icir"
+_SHAP_SAMPLE_LIMIT = 2_048
 
 
 def _check_index(index: pd.Index) -> None:
@@ -166,6 +167,53 @@ def _fit_tree(
     return model.model
 
 
+def _shap_importance(
+    booster: Any,
+    features: pd.DataFrame,
+    valid_usable: np.ndarray,
+    bounds: tuple[str, str],
+    factor_ids: tuple[str, ...],
+    seed: int,
+) -> dict[str, Any]:
+    positions = np.flatnonzero(valid_usable)
+    population = len(positions)
+    if population > _SHAP_SAMPLE_LIMIT:
+        positions = np.sort(
+            np.random.default_rng(seed).choice(positions, _SHAP_SAMPLE_LIMIT, replace=False)
+        )
+    sample = {
+        "split": "valid",
+        "start_date": bounds[0],
+        "end_date": bounds[1],
+        "population_rows": population,
+        "sample_rows": len(positions),
+        "policy": "finite-label rows with any observed feature; uniform without replacement",
+        "seed": seed,
+    }
+    try:
+        contributions = np.asarray(
+            booster.predict(features.iloc[positions].to_numpy(), pred_contrib=True), dtype=float
+        )
+    except import_module("lightgbm.basic").LightGBMError:
+        return {"shap_sample": sample, "shap_unavailable": "Booster does not support contributions"}
+    if (
+        contributions.shape != (len(positions), len(features.columns) + 1)
+        or not np.isfinite(contributions).all()
+    ):
+        return {"shap_sample": sample, "shap_unavailable": "Expected finite scalar TreeSHAP values"}
+    # LightGBM appends the base margin; it is not a feature contribution.
+    magnitudes = np.abs(contributions[:, :-1]).mean(axis=0)
+    importance = dict(zip(features.columns, map(float, magnitudes), strict=True))
+    ranked = sorted(importance, key=importance.__getitem__, reverse=True)
+    total = sum(importance.values())
+    return {
+        "shap_sample": sample,
+        "mean_abs_shap": importance,
+        "auto_shap_ranks": {name: ranked.index(name) + 1 for name in factor_ids},
+        "auto_shap_share": sum(importance[name] for name in factor_ids) / total if total else None,
+    }
+
+
 @dataclass
 class FittedSynthesis:
     mode: SynthesisMode
@@ -298,6 +346,16 @@ def fit_synthesis(
         best_iteration=int(fitted.booster.best_iteration),
         auto_gain_ranks={name: ranked.index(name) + 1 for name in factors},
         auto_gain_share=auto_gain / total_gain if total_gain > 0 else None,
+    )
+    fitted.metadata.update(
+        _shap_importance(
+            fitted.booster,
+            features,
+            (usable & valid).to_numpy(),
+            segments["valid"],
+            fitted.factor_ids,
+            random_seed,
+        )
     )
     return fitted
 

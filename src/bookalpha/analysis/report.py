@@ -20,11 +20,17 @@ from bookalpha.schemas import (
     SynthesisMode,
     UsageSummary,
 )
+from bookalpha.schemas.backtest import TestFactorRanks
 
 Row = dict[str, object]
 WINDOWS = {
     "early-2024": (date(2024, 1, 1), date(2024, 2, 29)),
     "september-2024": (date(2024, 9, 1), date(2024, 9, 30)),
+}
+_TREE_MODELS = {
+    SynthesisMode.LIGHTGBM,
+    SynthesisMode.ALPHA158_BASELINE,
+    SynthesisMode.ALPHA158_INCREMENTAL,
 }
 
 
@@ -85,7 +91,6 @@ def analyze_nodes(
                 "acceptance_per_evaluation": ratio(kept, len(valid)),
                 "acceptance_per_candidate": ratio(kept, len(subset)),
                 "mean_valid_rank_ic": fmean(valid) if valid else None,
-                "mean_test_rank_ic": None,
             }
         )
     rejections = Counter(
@@ -136,9 +141,87 @@ def analyze_nodes(
         )
 
 
+def _analyze_test_ranks(
+    result: Analysis, exp_id: str, nodes: list[EvolutionNode], by_pool: dict[str, TestFactorRanks]
+) -> None:
+    accepted = [n for n in nodes if n.status == NodeStatus.ACCEPTED]
+    for universe in ("csi300", "csi500"):
+        key = {"run": exp_id, "universe": universe}
+        observed = by_pool.get(universe)
+        ranks = observed.factors if observed else {}
+        horizon = observed.primary_horizon if observed else None
+        if observed and ranks.keys() != {n.node_id for n in accepted}:
+            raise ValueError(
+                f"{exp_id}/{universe}: Test RankIC must cover exactly the accepted pool"
+            )
+        grouped: dict[DerivationType, list[float]] = defaultdict(list)
+        for node in accepted:
+            stat = ranks.get(node.node_id)
+            result.tables["Test factors"].append(
+                {
+                    **key,
+                    "type": node.derivation_type.value,
+                    "node": node.node_id,
+                    "primary_horizon": horizon,
+                    "rank_ic": stat.rank_ic if stat else None,
+                    "trading_days": stat.trading_days if stat else None,
+                }
+            )
+            if stat is not None and stat.rank_ic is not None:
+                grouped[node.derivation_type].append(stat.rank_ic)
+        for kind in DerivationType:
+            values = grouped[kind]
+            result.tables["Test derivations"].append(
+                {
+                    **key,
+                    "type": kind.value,
+                    "primary_horizon": horizon,
+                    "n_factors": len(values) if observed else None,
+                    "mean_test_rank_ic": fmean(values) if values else None,
+                }
+            )
+
+
+def _analyze_importance(result: Analysis, bt: BacktestSummary, key: Row) -> None:
+    metadata = bt.metadata
+    sample = metadata.get("shap_sample", {})
+    result.tables["Model importance"].append(
+        {
+            **key,
+            "fit_universe": metadata.get("fit_universe"),
+            "auto_gain_share": metadata.get("auto_gain_share"),
+            "auto_shap_share": metadata.get("auto_shap_share"),
+            "shap_split": sample.get("split"),
+            "shap_start_date": sample.get("start_date"),
+            "shap_end_date": sample.get("end_date"),
+            "shap_population_rows": sample.get("population_rows"),
+            "shap_sample_rows": sample.get("sample_rows"),
+            "shap_seed": sample.get("seed"),
+            "shap_sample_policy": sample.get("policy"),
+            "shap_unavailable": metadata.get("shap_unavailable"),
+        }
+    )
+    gain_ranks = metadata.get("auto_gain_ranks", {})
+    shap_ranks = metadata.get("auto_shap_ranks", {})
+    shap_importance = metadata.get("mean_abs_shap", {})
+    for node in bt.factor_ids:
+        result.tables["Auto factor importance"].append(
+            {
+                **key,
+                "node": node,
+                "gain": bt.feature_importance.get(node),
+                "gain_rank": gain_ranks.get(node),
+                "mean_abs_shap": shap_importance.get(node),
+                "shap_rank": shap_ranks.get(node),
+            }
+        )
+
+
 def analyze_backtest(result: Analysis, bt: BacktestSummary) -> None:
-    key = {"run": bt.exp_id, "universe": bt.universe, "synthesis": bt.synthesis_mode.value}
+    key: Row = {"run": bt.exp_id, "universe": bt.universe, "synthesis": bt.synthesis_mode.value}
     result.backtests.append(bt)
+    if bt.synthesis_mode in _TREE_MODELS:
+        _analyze_importance(result, bt, key)
     for split, metrics in (("train", bt.train), ("valid", bt.valid), ("test", bt.test)):
         result.tables["Performance"].append(
             {
@@ -198,6 +281,7 @@ def collect(runs: Path, mock_only: bool) -> Analysis:
             raise ValueError(f"{root}/usage.json: run identity mismatch")
         analyze_nodes(result, m, nodes, usage)
         available = {}
+        test_ranks: dict[str, TestFactorRanks] = {}
         for file in sorted((root / "backtest").glob("*.json")):
             bt = BacktestSummary.model_validate_json(file.read_bytes())
             if (
@@ -208,6 +292,11 @@ def collect(runs: Path, mock_only: bool) -> Analysis:
                 raise ValueError(f"{file}: inconsistent backtest identity or provenance")
             analyze_backtest(result, bt)
             available[(bt.universe, bt.synthesis_mode)] = bt.test is not None
+            if (payload := bt.metadata.get("test_factor_rank_ic")) is not None:
+                ranks = TestFactorRanks.model_validate(payload)
+                if bt.test is None or test_ranks.setdefault(bt.universe, ranks) != ranks:
+                    raise ValueError(f"{file}: inconsistent Test factor RankIC")
+        _analyze_test_ranks(result, m.exp_id, nodes, test_ranks)
         for pool in ("csi300", "csi500"):
             for mode in SynthesisMode:
                 observed = available.get((pool, mode))
