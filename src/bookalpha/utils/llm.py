@@ -1,14 +1,408 @@
-"""Interface for creating role-specific LLM clients."""
+"""Role-specific clients for OpenAI-compatible chat completions."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+import json
+import os
+import re
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from itertools import chain
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar
+
+from pydantic import BaseModel, ValidationError
 
 if TYPE_CHECKING:
-    from bookalpha.config import LLMConfig
+    from bookalpha.config import LLMConfig, RoleConfig
+
+T = TypeVar("T", bound=BaseModel)
 
 
-def create_llm_client(config: LLMConfig, *, role: str) -> Any:
-    raise NotImplementedError(
-        "bookalpha.utils.llm.create_llm_client is not implemented yet (planned for M4)."
+class LLMInvocationError(RuntimeError):
+    """A completion failed or did not return a usable answer."""
+
+
+class StructuredOutputError(LLMInvocationError):
+    """The model's answer could not be parsed or validated as structured output."""
+
+
+class UsageCallback(Protocol):
+    def __call__(
+        self,
+        *,
+        role: str,
+        model: str,
+        input_tokens: int,
+        output_tokens: int,
+        retries: int,
+    ) -> None: ...
+
+
+@dataclass(frozen=True)
+class ToolSpec:
+    name: str
+    description: str
+    parameters: dict[str, Any]
+    handler: Callable[[dict[str, Any]], Any]
+
+
+_JSON_FENCE = re.compile(r"```(?:json\b)?[ \t]*(.*?)```", re.IGNORECASE | re.DOTALL)
+_JSON_OPENERS = re.compile(r"[\[{]")
+_JSON_CLOSERS = {"{": "}", "[": "]"}
+
+
+def _balanced_json_candidates(text: str) -> Iterator[str]:
+    previous_end = 0
+    for match in _JSON_OPENERS.finditer(text):
+        start = match.start()
+        if start < previous_end:
+            continue
+        closers = [_JSON_CLOSERS[match.group()]]
+        in_string = escaped = False
+        for index in range(start + 1, len(text)):
+            char = text[index]
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == '"':
+                    in_string = False
+            elif char == '"':
+                in_string = True
+            elif char in _JSON_CLOSERS:
+                closers.append(_JSON_CLOSERS[char])
+            elif char in "}]":
+                if char != closers.pop():
+                    break
+                if not closers:
+                    previous_end = index + 1
+                    yield text[start:previous_end]
+                    break
+
+
+def extract_json_payload(raw_text: str) -> str:
+    """Return valid JSON from a plain, fenced, or prose-wrapped response."""
+    stripped = raw_text.strip()
+    try:
+        json.loads(stripped)
+    except json.JSONDecodeError as exc:
+        parse_error = exc
+    else:
+        return stripped
+
+    fenced = (match.group(1).strip() for match in _JSON_FENCE.finditer(stripped))
+    for payload in chain(fenced, _balanced_json_candidates(stripped)):
+        try:
+            json.loads(payload)
+        except json.JSONDecodeError as exc:
+            parse_error = exc
+        else:
+            return payload
+
+    raise StructuredOutputError(f"No valid JSON payload found. {parse_error}") from parse_error
+
+
+def _field(value: Any, name: str) -> Any:
+    if isinstance(value, Mapping):
+        return value.get(name)
+    return getattr(value, name, None)
+
+
+def _message_text(message: Any) -> str:
+    content = _field(message, "content")
+    return content if isinstance(content, str) else ""
+
+
+def _token_count(usage: Any, name: str, alternate: str) -> int:
+    count = _field(usage, name)
+    if not isinstance(count, int):
+        count = _field(usage, alternate)
+    return count if isinstance(count, int) else 0
+
+
+def _tool_call_payload(call: Any) -> dict[str, Any]:
+    function = _field(call, "function")
+    return {
+        "id": _field(call, "id"),
+        "type": "function",
+        "function": {"name": _field(function, "name"), "arguments": _field(function, "arguments")},
+    }
+
+
+def _dump_tool_model(value: Any) -> Any:
+    if isinstance(value, BaseModel):
+        return value.model_dump(mode="json")
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
+def _run_tool(tool: ToolSpec | None, name: str, arguments: Any) -> str:
+    try:
+        parsed = json.loads(arguments)
+    except (json.JSONDecodeError, TypeError) as exc:
+        return json.dumps({"error": f"Invalid JSON arguments: {exc}"}, ensure_ascii=False)
+    if not isinstance(parsed, dict):
+        return json.dumps({"error": "Invalid JSON arguments: expected a JSON object"})
+    if tool is None:
+        return json.dumps({"error": f"Unknown tool: {name}"}, ensure_ascii=False)
+
+    try:
+        return json.dumps(tool.handler(parsed), ensure_ascii=False, default=_dump_tool_model)
+    except NotImplementedError:
+        raise
+    except Exception as exc:
+        return json.dumps({"error": str(exc)}, ensure_ascii=False)
+
+
+class RoleLLMClient:
+    """Run text and structured completions with settings for one configured role."""
+
+    def __init__(
+        self,
+        *,
+        role: str,
+        role_config: RoleConfig,
+        api_key: str | None = None,
+        base_url: str | None = None,
+        client: Any | None = None,
+        on_usage: UsageCallback | None = None,
+        retry_min_wait: float = 0.5,
+        retry_max_wait: float = 8.0,
+    ) -> None:
+        self.role: str = role
+        self.role_config: RoleConfig = role_config
+        self.model: str = role_config.model
+        self.on_usage: UsageCallback | None = on_usage
+        self._retry_min_wait = retry_min_wait
+        self._retry_max_wait = retry_max_wait
+        if client is None:
+            from openai import OpenAI
+
+            client = OpenAI(
+                api_key=api_key,
+                base_url=base_url,
+                timeout=role_config.timeout_seconds,
+                max_retries=0,
+            )
+        self._client: Any = client
+
+    def set_usage_callback(self, callback: UsageCallback | None) -> None:
+        self.on_usage = callback
+
+    @staticmethod
+    def _is_transient_error(exc: BaseException) -> bool:
+        if isinstance(exc, (TimeoutError, ConnectionError)):
+            return True
+        status = getattr(exc, "status_code", None)
+        if isinstance(status, int) and (status in {408, 429} or status >= 500):
+            return True
+
+        try:
+            from openai import (
+                APIConnectionError,
+                APITimeoutError,
+                InternalServerError,
+                RateLimitError,
+            )
+        except ImportError:
+            return False
+        return isinstance(
+            exc, (APITimeoutError, APIConnectionError, RateLimitError, InternalServerError)
+        )
+
+    def _report_usage(self, usage: Any, retries: int) -> None:
+        callback = self.on_usage
+        if callback is not None:
+            callback(
+                role=self.role,
+                model=self.model,
+                input_tokens=_token_count(usage, "prompt_tokens", "input_tokens"),
+                output_tokens=_token_count(usage, "completion_tokens", "output_tokens"),
+                retries=retries,
+            )
+
+    def _request(
+        self, messages: list[dict[str, Any]], *, tools: Sequence[dict[str, Any]] = ()
+    ) -> Any:
+        from tenacity import Retrying, retry_if_exception, stop_after_attempt, wait_exponential
+
+        options = {"tools": tools} if tools else {}
+        attempts = Retrying(
+            retry=retry_if_exception(self._is_transient_error),
+            stop=stop_after_attempt(1 + max(0, self.role_config.max_retries)),
+            wait=wait_exponential(
+                multiplier=self._retry_min_wait, min=self._retry_min_wait, max=self._retry_max_wait
+            ),
+            reraise=True,
+        )
+        retries = 0
+        try:
+            for attempt in attempts:
+                with attempt:
+                    retries = attempt.retry_state.attempt_number - 1
+                    response = self._client.chat.completions.create(
+                        model=self.model,
+                        messages=messages,
+                        temperature=self.role_config.temperature,
+                        max_tokens=self.role_config.max_tokens,
+                        **options,
+                    )
+        except Exception as exc:
+            self._report_usage(None, retries)
+            if self._is_transient_error(exc):
+                raise LLMInvocationError(
+                    f"LLM request for {self.role!r} ({self.model}) failed after {retries} "
+                    f"retries: {exc}"
+                ) from exc
+            raise
+
+        self._report_usage(_field(response, "usage"), retries)
+        choices = _field(response, "choices")
+        message = _field(choices[0], "message") if choices else None
+        if message is None:
+            raise LLMInvocationError(f"LLM response for {self.role!r} contained no message")
+        return message
+
+    def _complete_with_tools(
+        self,
+        messages: list[dict[str, Any]],
+        tools: Sequence[ToolSpec],
+        max_tool_rounds: int,
+    ) -> str:
+        if not tools:
+            return _message_text(self._request(messages))
+
+        registered = {tool.name: tool for tool in tools}
+        tool_definitions = [
+            {
+                "type": "function",
+                "function": {
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.parameters,
+                },
+            }
+            for tool in tools
+        ]
+        for _ in range(max_tool_rounds):
+            message = self._request(messages, tools=tool_definitions)
+            calls = _field(message, "tool_calls")
+            if not calls:
+                return _message_text(message)
+
+            tool_calls = [_tool_call_payload(call) for call in calls]
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": _field(message, "content"),
+                    "tool_calls": tool_calls,
+                }
+            )
+            for call in tool_calls:
+                function = call["function"]
+                name = function["name"]
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call["id"],
+                        "name": name,
+                        "content": _run_tool(registered.get(name), name, function["arguments"]),
+                    }
+                )
+
+        messages.append(
+            {"role": "user", "content": "Tool calls are exhausted. Output the final answer now."}
+        )
+        text = _message_text(self._request(messages))
+        if not text.strip():
+            raise LLMInvocationError(f"LLM returned no final answer for {self.role!r} after tools")
+        return text
+
+    def complete_text(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        tools: Sequence[ToolSpec] = (),
+        max_tool_rounds: int = 5,
+    ) -> str:
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+        text = self._complete_with_tools(messages, tools, max_tool_rounds)
+        if not text.strip():
+            raise LLMInvocationError(f"LLM returned no answer for {self.role!r}")
+        return text
+
+    def complete_structured(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        response_model: type[T],
+        tools: Sequence[ToolSpec] = (),
+        max_tool_rounds: int = 5,
+        max_schema_retries: int = 2,
+    ) -> T:
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+        text = self._complete_with_tools(messages, tools, max_tool_rounds)
+        remaining_retries = max(0, max_schema_retries)
+        while True:
+            try:
+                return response_model.model_validate_json(extract_json_payload(text))
+            except (StructuredOutputError, ValidationError) as exc:
+                if remaining_retries == 0:
+                    raise StructuredOutputError(
+                        f"LLM output for {self.role!r} failed {response_model.__name__} "
+                        f"validation: {exc}"
+                    ) from exc
+                fields = ", ".join(response_model.model_fields)
+                messages.extend(
+                    [
+                        {"role": "assistant", "content": text},
+                        {
+                            "role": "user",
+                            "content": (
+                                f"Correct the previous response and return only valid JSON for "
+                                f"{response_model.__name__}. Expected fields: {fields}.\n{exc}"
+                            ),
+                        },
+                    ]
+                )
+            remaining_retries -= 1
+            text = _message_text(self._request(messages))
+
+
+def create_llm_client(
+    config: LLMConfig,
+    *,
+    role: str,
+    on_usage: UsageCallback | None = None,
+    client: Any | None = None,
+) -> RoleLLMClient:
+    """Resolve a configured role and construct its chat completion client."""
+    supported_roles = type(config.roles).model_fields
+    if role not in supported_roles:
+        roles = ", ".join(supported_roles)
+        raise ValueError(f"Unknown LLM role {role!r}. Supported roles: {roles}")
+
+    api_key = base_url = None
+    if client is None:
+        key_env = config.provider.api_key_env
+        api_key = os.environ.get(key_env, "").strip()
+        if not api_key:
+            raise ValueError(f"Missing LLM API key in environment variable {key_env}")
+        base_url = os.environ.get(config.provider.base_url_env, "").strip() or None
+
+    return RoleLLMClient(
+        role=role,
+        role_config=getattr(config.roles, role),
+        api_key=api_key,
+        base_url=base_url,
+        client=client,
+        on_usage=on_usage,
     )
