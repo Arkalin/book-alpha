@@ -1,0 +1,477 @@
+"""Prompt assembly, tool binding, and runtime checks for the four agent roles."""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any
+
+from bookalpha.schemas import (
+    AgentDecision,
+    CriticDecision,
+    CriticReview,
+    DerivationType,
+    HypothesisSpec,
+    RejectReasonCategory,
+    RevisionPlan,
+)
+from bookalpha.utils.llm import ToolSpec
+
+from .memory import format_chapter_coverage_hint, select_relevant_experiences
+from .prompts import get_role_prompt
+
+if TYPE_CHECKING:
+    from bookalpha.config import EvolutionConfig
+    from bookalpha.schemas import (
+        ChapterContext,
+        ChapterCoverage,
+        DiagnosisReport,
+        EvolutionNode,
+        ExperienceEntry,
+        FactorFamily,
+        LibraryType,
+        RetrievalResult,
+        SandboxReport,
+        SplitDiagnosisMetrics,
+    )
+    from bookalpha.utils.llm import RoleLLMClient
+
+    from .services import EvolutionServices
+    from .state import ExplorationMode
+
+
+_CODE_FENCE = re.compile(r"```([^\r\n`]*)\r?\n(.*?)```", re.DOTALL)
+_COMPUTE_FACTOR = re.compile(r"\bdef\s+compute_factor\s*\(")
+
+
+def _build_rag_tools(
+    services: EvolutionServices,
+    *,
+    use_idea_rag: bool,
+    use_remediation_rag: bool,
+    chunk_library_map: dict[str, LibraryType] | None,
+    rag_citations: list[str] | None,
+) -> list[ToolSpec]:
+    def record(results: list[RetrievalResult]) -> list[RetrievalResult]:
+        for item in results:
+            if chunk_library_map is not None:
+                chunk_library_map[item.chunk_id] = item.library_type
+            if rag_citations is not None:
+                citation = item.citation or item.chunk_id
+                if citation not in rag_citations:
+                    rag_citations.append(citation)
+        return results
+
+    def search_ideas(args: dict[str, Any]) -> list[RetrievalResult]:
+        return record(
+            services.search_alpha_ideas(
+                args["query"],
+                factor_family=args.get("factor_family"),
+                exclude_chapters=args.get("exclude_chapters"),
+                view=args.get("view", "mechanism_card"),
+                include_proxyable=args.get("include_proxyable", True),
+                top_k=args.get("top_k", 5),
+            )
+        )
+
+    def search_remediation(args: dict[str, Any]) -> list[RetrievalResult]:
+        return record(
+            services.search_remediation(args["symptoms"], args["query"], top_k=args.get("top_k", 5))
+        )
+
+    tools = []
+    if use_idea_rag:
+        tools.append(
+            ToolSpec(
+                name="search_alpha_ideas",
+                description="Search the alpha idea library for mechanisms or raw source chunks.",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string"},
+                        "factor_family": {"type": "string"},
+                        "exclude_chapters": {"type": "array", "items": {"type": "string"}},
+                        "view": {
+                            "type": "string",
+                            "enum": ["mechanism_card", "raw_chunk"],
+                            "default": "mechanism_card",
+                        },
+                        "include_proxyable": {"type": "boolean", "default": True},
+                        "top_k": {"type": "integer", "default": 5},
+                    },
+                    "required": ["query"],
+                },
+                handler=search_ideas,
+            )
+        )
+    if use_remediation_rag:
+        tools.append(
+            ToolSpec(
+                name="search_remediation",
+                description="Search the remediation library for fixes to observed decay symptoms.",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "symptoms": {"type": "array", "items": {"type": "string"}},
+                        "query": {"type": "string"},
+                        "top_k": {"type": "integer", "default": 5},
+                    },
+                    "required": ["symptoms", "query"],
+                },
+                handler=search_remediation,
+            )
+        )
+    return tools
+
+
+def build_researcher_tools(
+    config: EvolutionConfig,
+    services: EvolutionServices,
+    *,
+    chunk_library_map: dict[str, LibraryType] | None = None,
+    rag_citations: list[str] | None = None,
+) -> list[ToolSpec]:
+    if not config.use_idea_rag:
+        return []
+    return _build_rag_tools(
+        services,
+        use_idea_rag=True,
+        use_remediation_rag=config.use_remediation_rag,
+        chunk_library_map=chunk_library_map,
+        rag_citations=rag_citations,
+    )
+
+
+def build_diagnostician_tools(
+    config: EvolutionConfig,
+    services: EvolutionServices,
+    *,
+    chunk_library_map: dict[str, LibraryType] | None = None,
+    rag_citations: list[str] | None = None,
+) -> list[ToolSpec]:
+    if not config.use_6d_diagnosis:
+        return []
+    return _build_rag_tools(
+        services,
+        use_idea_rag=config.use_idea_rag,
+        use_remediation_rag=config.use_remediation_rag,
+        chunk_library_map=chunk_library_map,
+        rag_citations=rag_citations,
+    )
+
+
+def _json(data: Any) -> str:
+    return json.dumps(data, ensure_ascii=False, indent=2)
+
+
+def _experience_context(
+    experiences: Sequence[ExperienceEntry], *, mask_symptoms: bool
+) -> list[dict[str, Any]]:
+    fields = (
+        {"factor_family", "revision_type", "delta_fitness", "lesson"} if mask_symptoms else None
+    )
+    return [entry.model_dump(mode="json", include=fields) for entry in experiences]
+
+
+def run_researcher(
+    *,
+    client: RoleLLMClient,
+    config: EvolutionConfig,
+    services: EvolutionServices,
+    exploration_mode: ExplorationMode,
+    coverage: ChapterCoverage | None = None,
+    experiences: Sequence[ExperienceEntry] = (),
+    pool_factor_ids: Sequence[str] = (),
+    prior_critic_feedback: Sequence[CriticReview] = (),
+    chunk_library_map: dict[str, LibraryType] | None = None,
+    rag_citations: list[str] | None = None,
+) -> HypothesisSpec:
+    mask_symptoms = not config.use_6d_diagnosis
+    selected = select_relevant_experiences(experiences, mask_symptoms=mask_symptoms)
+    context = {
+        "exploration_mode": exploration_mode if config.use_idea_rag else "first_principles",
+        "pool_factor_ids": list(pool_factor_ids),
+        "experiences": _experience_context(selected, mask_symptoms=mask_symptoms),
+        "prior_critic_feedback": [
+            review.model_dump(mode="json") for review in prior_critic_feedback
+        ],
+    }
+    user_prompt = _json(context)
+    if coverage is not None:
+        user_prompt += "\n\n" + format_chapter_coverage_hint(coverage)
+
+    proposal = client.complete_structured(
+        system_prompt=get_role_prompt("researcher"),
+        user_prompt=user_prompt,
+        response_model=HypothesisSpec,
+        tools=build_researcher_tools(
+            config, services, chunk_library_map=chunk_library_map, rag_citations=rag_citations
+        ),
+    )
+    if not config.use_idea_rag:
+        return proposal.model_copy(
+            update={"derivation_type": DerivationType.FIRST_PRINCIPLES, "source_claim": []}
+        )
+    return proposal
+
+
+def _format_chapter_context(chunk_id: str, context: ChapterContext) -> str:
+    parts = [f"Citation {chunk_id} | {context.book} | {context.chapter} | page {context.page}"]
+    for label, chunks in (
+        ("center_chunk", [context.center_chunk]),
+        ("previous_chunks", context.previous_chunks),
+        ("next_chunks", context.next_chunks),
+    ):
+        for chunk in chunks:
+            parts.append(
+                f"{label} | {chunk.chunk_id} | {chunk.book} | {chunk.chapter} | page {chunk.page}\n"
+                f"{chunk.text}"
+            )
+    return "\n\n".join(parts)
+
+
+def run_critic(
+    *,
+    client: RoleLLMClient,
+    config: EvolutionConfig,
+    services: EvolutionServices,
+    proposal: HypothesisSpec | RevisionPlan,
+    parent_code: str | None = None,
+    chunk_library_map: dict[str, LibraryType] | None = None,
+) -> CriticReview:
+    no_rag = not config.use_idea_rag and not config.use_remediation_rag
+    parts = [f"Proposal ({type(proposal).__name__})\n{proposal.model_dump_json(indent=2)}"]
+    if isinstance(proposal, RevisionPlan) and parent_code is not None:
+        parts.append(f"Parent code\n{parent_code}")
+    if not proposal.source_claim and (
+        proposal.derivation_type == DerivationType.FIRST_PRINCIPLES or no_rag
+    ):
+        reason = "no_rag" if no_rag else "first_principles"
+        parts.append(f"Layer 1 skipped ({reason}). Perform Layer 2 only.")
+    else:
+        parts.append("Perform both layers. Use the prefetched source excerpts for Layer 1.")
+        for claim in proposal.source_claim:
+            try:
+                context = services.get_chapter_context(
+                    claim.chunk_id, window=1, include_raw_formula=True
+                )
+                if context is None or not context.center_chunk.text.strip():
+                    raise ValueError("No source text was returned")
+            except (LookupError, ValueError, FileNotFoundError) as exc:
+                return CriticReview(
+                    decision=CriticDecision.REJECT,
+                    reject_reason_category=RejectReasonCategory.CITATION_HALLUCINATION,
+                    grounding_feedback=f"Cannot resolve citation {claim.chunk_id!r}. {exc}",
+                    extension_feedback="Layer 2 was skipped after citation lookup failed.",
+                    actionable_suggestions=[
+                        f"Replace {claim.chunk_id!r} with a verifiable source, or remove the claim "
+                        "if the mechanism is derived from first principles."
+                    ],
+                )
+            if chunk_library_map is not None:
+                chunk_library_map[claim.chunk_id] = context.center_chunk.library_type
+            parts.append(_format_chapter_context(claim.chunk_id, context))
+
+    review = client.complete_structured(
+        system_prompt=get_role_prompt("critic"),
+        user_prompt="\n\n".join(parts),
+        response_model=CriticReview,
+        tools=(),
+    )
+    category = review.reject_reason_category
+    if review.decision == CriticDecision.APPROVE:
+        category = RejectReasonCategory.NONE
+    elif category == RejectReasonCategory.NONE:
+        category = RejectReasonCategory.LOGIC_FLAW
+    return review.model_copy(update={"reject_reason_category": category})
+
+
+def extract_factor_code(raw_text: str) -> str:
+    """Extract Python source and require the sandbox entry point."""
+    fences = list(_CODE_FENCE.finditer(raw_text))
+    candidates = (
+        [match[2] for match in fences if match[1].strip().lower() in {"", "python"}]
+        if fences
+        else [raw_text]
+    )
+    for code in candidates:
+        if _COMPUTE_FACTOR.search(code):
+            return code.strip()
+    raise ValueError("Expected Python code defining compute_factor(df).")
+
+
+def run_coder(
+    *,
+    client: RoleLLMClient,
+    proposal: HypothesisSpec | RevisionPlan,
+    parent_code: str | None = None,
+    sandbox_feedback: Sequence[SandboxReport] = (),
+    max_format_retries: int = 1,
+) -> str:
+    system_prompt = get_role_prompt("coder")
+    parts = [f"Approved proposal\n{proposal.model_dump_json(indent=2)}"]
+    if parent_code is not None:
+        parts.append(f"Parent code\n{parent_code}")
+    for attempt, report in enumerate(sandbox_feedback, start=1):
+        details = report.model_dump(
+            mode="json",
+            include={
+                "error_type": True,
+                "error_message": True,
+                "ast_metrics": {"violations", "constant_only_change"},
+                "dynamic_check": {"first_divergent_date", "error_message"},
+                "health_check": {"violations"},
+            },
+        )
+        feedback = f"Sandbox feedback from attempt {attempt}\n{_json(details)}"
+        if report.traceback is not None:
+            feedback += f"\nTraceback\n{report.traceback}"
+        parts.append(feedback)
+    base_prompt = user_prompt = "\n\n".join(parts)
+    remaining_retries = max(0, max_format_retries)
+    while True:
+        raw_text = client.complete_text(
+            system_prompt=system_prompt, user_prompt=user_prompt, tools=()
+        )
+        try:
+            return extract_factor_code(raw_text)
+        except ValueError as exc:
+            if remaining_retries == 0:
+                raise
+            remaining_retries -= 1
+            user_prompt = base_prompt + (
+                f"\n\nFormat feedback. {exc} Return the complete source in a single "
+                "Python code fence, including the def compute_factor(df) entry point."
+            )
+
+
+def _coarse_split(split: SplitDiagnosisMetrics) -> dict[str, float | None]:
+    return {
+        "ic": split.ic,
+        "rank_ic": split.rank_ic,
+        "rank_icir": split.rank_icir,
+        "net_sharpe": split.turnover_cost.net_sharpe,
+    }
+
+
+def format_diagnosis_for_diagnostician(
+    diagnosis: DiagnosisReport, *, use_6d_diagnosis: bool
+) -> dict[str, Any]:
+    """Expose the diagnostic fields allowed by the experiment configuration."""
+    if use_6d_diagnosis:
+        return diagnosis.model_dump(
+            mode="json", exclude={"factor_id", "split_mode", "primary_horizon"}
+        )
+    return {
+        "train": _coarse_split(diagnosis.train),
+        "valid": _coarse_split(diagnosis.valid),
+        "fitness_score": diagnosis.fitness.total_score,
+        "gate_passed": diagnosis.gate.passed,
+        "signal_sign": diagnosis.signal_sign,
+    }
+
+
+def _diagnostician_node_context(node: EvolutionNode, *, use_6d_diagnosis: bool) -> dict[str, Any]:
+    return {
+        "node_id": node.node_id,
+        "iteration": node.iteration,
+        "status": node.status.value,
+        "diagnosis": (
+            format_diagnosis_for_diagnostician(node.diagnosis, use_6d_diagnosis=use_6d_diagnosis)
+            if node.diagnosis is not None
+            else None
+        ),
+    }
+
+
+def _node_fitness(node: EvolutionNode) -> float | None:
+    if node.fitness_score is not None:
+        return node.fitness_score
+    return node.diagnosis.fitness.total_score if node.diagnosis is not None else None
+
+
+def run_diagnostician(
+    *,
+    client: RoleLLMClient,
+    config: EvolutionConfig,
+    services: EvolutionServices,
+    current_node: EvolutionNode,
+    best_node: EvolutionNode,
+    factor_family: FactorFamily | None = None,
+    seed_history: Sequence[EvolutionNode] = (),
+    experiences: Sequence[ExperienceEntry] = (),
+    prior_critic_feedback: Sequence[CriticReview] = (),
+    reverted: bool = False,
+    chunk_library_map: dict[str, LibraryType] | None = None,
+    rag_citations: list[str] | None = None,
+) -> RevisionPlan:
+    use_6d = config.use_6d_diagnosis
+    diagnosis = current_node.diagnosis
+    selected = select_relevant_experiences(
+        experiences,
+        factor_family=factor_family,
+        decay_symptoms=diagnosis.decay_symptoms if use_6d and diagnosis is not None else (),
+        top_k=5,
+        mask_symptoms=not use_6d,
+    )
+    context = {
+        "factor_family": factor_family,
+        "current_node": _diagnostician_node_context(current_node, use_6d_diagnosis=use_6d),
+        "best_node": _diagnostician_node_context(best_node, use_6d_diagnosis=use_6d),
+        "seed_history": [
+            _diagnostician_node_context(node, use_6d_diagnosis=use_6d) for node in seed_history
+        ],
+        "experiences": _experience_context(selected, mask_symptoms=not use_6d),
+        "prior_critic_feedback": [
+            review.model_dump(mode="json") for review in prior_critic_feedback
+        ],
+        "reverted": reverted,
+    }
+    parts = [_json(context), f"Keep-or-Revert base_node_id = {best_node.node_id}"]
+    if best_node.code is not None:
+        parts.append(f"Best node code\n{best_node.code}")
+    if reverted:
+        best_fitness = _node_fitness(best_node)
+        current_fitness = _node_fitness(current_node)
+        if best_fitness is not None and current_fitness is not None:
+            parts.append(f"Fitness drop from best node: {best_fitness - current_fitness:g}")
+        if current_node.code_diff is not None:
+            parts.append(f"Degraded node code_diff\n{current_node.code_diff}")
+
+    system_prompt = get_role_prompt("diagnostician")
+    if not use_6d:
+        # The masked role only needs the template's coarse-diagnosis instructions.
+        system_prompt = "\n".join(
+            line
+            for line in system_prompt.splitlines()
+            if "`decay_symptoms`" not in line and "`DecaySymptom`" not in line
+        )
+    plan = client.complete_structured(
+        system_prompt=system_prompt,
+        user_prompt="\n\n".join(parts),
+        response_model=RevisionPlan,
+        tools=build_diagnostician_tools(
+            config, services, chunk_library_map=chunk_library_map, rag_citations=rag_citations
+        ),
+    )
+
+    updates: dict[str, Any] = {"base_node_id": best_node.node_id}
+    extension = plan.creative_extension
+    if (
+        diagnosis is not None
+        and not diagnosis.gate.passed
+        and plan.decision == AgentDecision.ACCEPT
+    ):
+        updates.update(
+            decision=AgentDecision.ABANDON,
+            attribution_summary=(
+                f"{plan.attribution_summary}\nRuntime rejected ACCEPT because the gate failed."
+            ).strip(),
+        )
+        extension = None
+    if not use_6d or (not config.use_remediation_rag and not config.use_idea_rag):
+        updates.update(derivation_type=DerivationType.FIRST_PRINCIPLES, source_claim=[])
+    if not use_6d and extension is not None:
+        extension = extension.model_copy(update={"target_symptoms": []})
+    return plan.model_copy(update={**updates, "creative_extension": extension})
