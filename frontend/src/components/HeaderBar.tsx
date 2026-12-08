@@ -84,7 +84,7 @@ export function HeaderBar({
           </div>
         </div>
 
-        <nav className="flex items-center gap-1 rounded-xl p-1" style={{ background: "var(--bg-subtle)" }}>
+        <nav className="grid w-full grid-cols-2 items-center gap-1 rounded-xl p-1 sm:flex sm:w-auto" style={{ background: "var(--bg-subtle)" }}>
           {TABS.map((tab) => {
             const Icon = tab.icon;
             const active = activeTab === tab.id;
@@ -92,6 +92,7 @@ export function HeaderBar({
               <button
                 key={tab.id}
                 type="button"
+                aria-pressed={active}
                 onClick={() => onSelectTab(tab.id)}
                 className="flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-all"
                 style={{
