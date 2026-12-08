@@ -94,6 +94,12 @@ def test_record_role_usage_rejects_invalid_names(role: object, model: object, fi
         (-1, 0, 0, 0.0, "input_tokens"),
         (0, -1, 0, 0.0, "output_tokens"),
         (0, 0, -1, 0.0, "retries"),
+        (True, 0, 0, 0.0, "input_tokens"),
+        (0, False, 0, 0.0, "output_tokens"),
+        (0, 0, True, 0.0, "retries"),
+        (0, 0, 0, False, "estimated_cost_usd"),
+        (0, 0, 0, "0.25", "estimated_cost_usd"),
+        pytest.param(0, 0, 0, 10**400, "estimated_cost_usd", id="cost-exceeds-float-range"),
         (0, 0, 0, -0.25, "estimated_cost_usd"),
         (0, 0, 0, float("nan"), "estimated_cost_usd"),
         (0, 0, 0, float("inf"), "estimated_cost_usd"),
@@ -101,7 +107,7 @@ def test_record_role_usage_rejects_invalid_names(role: object, model: object, fi
     ],
 )
 def test_record_role_usage_rejects_invalid_values(
-    input_tokens: int, output_tokens: int, retries: int, cost: float, field: str
+    input_tokens: int, output_tokens: int, retries: int, cost: object, field: str
 ) -> None:
     summary = UsageSummary(exp_id="run")
 
@@ -113,10 +119,37 @@ def test_record_role_usage_rejects_invalid_values(
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             retries=retries,
-            estimated_cost_usd=cost,
+            estimated_cost_usd=cast(float, cost),
         )
 
     assert summary == UsageSummary(exp_id="run")
+
+
+@pytest.mark.parametrize("role", ["researcher", "critic"])
+def test_record_role_usage_rejects_cost_overflow_without_mutation(role: str) -> None:
+    summary = UsageSummary(exp_id="run")
+    record_role_usage(
+        summary,
+        role="researcher",
+        model="model-a",
+        input_tokens=12,
+        output_tokens=4,
+        estimated_cost_usd=1e308,
+    )
+    original = summary.model_copy(deep=True)
+
+    with pytest.raises(ValueError, match="estimated_cost_usd"):
+        record_role_usage(
+            summary,
+            role=role,
+            model="model-b",
+            input_tokens=5,
+            output_tokens=2,
+            retries=1,
+            estimated_cost_usd=1e308,
+        )
+
+    assert summary == original
 
 
 def test_usage_summary_round_trips_and_overwrites_with_zero_default_cost(tmp_path: Path) -> None:
@@ -135,6 +168,31 @@ def test_usage_summary_round_trips_and_overwrites_with_zero_default_cost(tmp_pat
     assert UsageSummary.model_validate_json(path.read_bytes()) == summary
     assert load_usage_summary(path) == summary
     assert list(path.parent.iterdir()) == [path]
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("total_requests", -1), ("total_estimated_cost_usd", float("inf"))],
+)
+def test_invalid_usage_summary_preserves_previous_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, value: int | float
+) -> None:
+    path = tmp_path / "usage.json"
+    original = UsageSummary(exp_id="run")
+    save_usage_summary(original, path)
+    original_payload = path.read_bytes()
+    invalid = original.model_copy(update={field: value})
+
+    def fail_open(*args: object, **kwargs: object) -> None:
+        pytest.fail("invalid summary must be rejected before opening a temporary file")
+
+    monkeypatch.setattr(usage, "NamedTemporaryFile", fail_open)
+    with pytest.raises(ValidationError, match=field):
+        save_usage_summary(invalid, path)
+
+    assert path.read_bytes() == original_payload
+    assert load_usage_summary(path) == original
+    assert list(tmp_path.iterdir()) == [path]
 
 
 def test_failed_usage_summary_replace_preserves_previous_file(

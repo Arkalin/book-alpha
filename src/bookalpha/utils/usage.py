@@ -30,34 +30,55 @@ def record_role_usage(
         ("output_tokens", output_tokens),
         ("retries", retries),
     ):
-        if not isinstance(count, int) or count < 0:
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
             raise ValueError(f"{name} must be a non-negative integer")
-    if not math.isfinite(estimated_cost_usd) or estimated_cost_usd < 0.0:
-        raise ValueError("estimated_cost_usd must be finite and non-negative")
+    try:
+        valid_cost = (
+            not isinstance(estimated_cost_usd, bool)
+            and isinstance(estimated_cost_usd, (int, float))
+            and math.isfinite(estimated_cost_usd)
+            and estimated_cost_usd >= 0.0
+        )
+    except OverflowError:
+        valid_cost = False
+    if not valid_cost:
+        raise ValueError("estimated_cost_usd must be a finite, non-negative number")
 
     usage = summary.roles.get(role)
     if usage is None:
         usage = RoleUsage(role=role, model=model)
-        summary.roles[role] = usage
 
+    role_cost = usage.estimated_cost_usd + estimated_cost_usd
+    if not math.isfinite(role_cost):
+        raise ValueError("role estimated_cost_usd must remain finite")
+    role_costs = {name: role_usage.estimated_cost_usd for name, role_usage in summary.roles.items()}
+    role_costs[role] = role_cost
+    total_cost = sum(role_costs.values(), 0.0)
+    if not math.isfinite(total_cost):
+        raise ValueError("total_estimated_cost_usd must remain finite")
+
+    summary.roles[role] = usage
     usage.model = model
     usage.requests += 1
     usage.retries += retries
     usage.input_tokens += input_tokens
     usage.output_tokens += output_tokens
-    usage.estimated_cost_usd += estimated_cost_usd
+    usage.estimated_cost_usd = role_cost
 
     roles = summary.roles.values()
     summary.total_requests = sum(usage.requests for usage in roles)
     summary.total_retries = sum(usage.retries for usage in roles)
     summary.total_input_tokens = sum(usage.input_tokens for usage in roles)
     summary.total_output_tokens = sum(usage.output_tokens for usage in roles)
-    summary.total_estimated_cost_usd = sum((usage.estimated_cost_usd for usage in roles), 0.0)
+    summary.total_estimated_cost_usd = total_cost
     return summary
 
 
 def save_usage_summary(summary: UsageSummary, path: str | Path) -> Path:
     """Atomically write a usage summary as UTF-8 JSON."""
+    payload = summary.model_dump_json(indent=2) + "\n"
+    UsageSummary.model_validate_json(payload)
+
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary_file = NamedTemporaryFile(
@@ -65,7 +86,7 @@ def save_usage_summary(summary: UsageSummary, path: str | Path) -> Path:
     )
     try:
         with temporary_file:
-            temporary_file.write(summary.model_dump_json(indent=2) + "\n")
+            temporary_file.write(payload)
             temporary_file.flush()
             os.fsync(temporary_file.fileno())
         os.replace(temporary_file.name, destination)
