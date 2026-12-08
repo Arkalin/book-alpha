@@ -19,6 +19,7 @@ from .common import (
 )
 from .diagnostics import (
     DiagnosisReport,
+    DiagnosticEvidence,
     DistributionAsymmetryMetrics,
     FitnessBreakdown,
     GateResult,
@@ -78,6 +79,7 @@ __all__ = [
     "DecaySymptom",
     "DerivationType",
     "DiagnosisReport",
+    "DiagnosticEvidence",
     "DistributionAsymmetryMetrics",
     "DynamicCheckResult",
     "EventRecord",
