@@ -9,7 +9,6 @@ from bookalpha.agents.roles import build_researcher_tools
 from bookalpha.agents.services import default_evolution_services
 from bookalpha.config import load_experiment_config
 from bookalpha.data import loader
-from bookalpha.rag import providers
 from bookalpha.rag.retriever import HybridRetriever
 from bookalpha.schemas import ChapterContext, LibraryType, RetrievalResult, SplitMode
 from bookalpha.testing import market, rag
@@ -59,7 +58,7 @@ def test_search_and_chapter_lookup_stay_bound_to_their_experiment(
         self: HybridRetriever, query: str, *, library_type: LibraryType, **options: Any
     ) -> list[RetrievalResult]:
         assert self.config is expected.rag
-        assert providers.settings() is expected.llm
+        assert self.llm is expected.llm
         assert options["top_k"] == expected.rag.retrieval.top_k
         if library_type == LibraryType.ALPHA_IDEA:
             assert options["view"] == expected.rag.retrieval.default_view
@@ -70,21 +69,16 @@ def test_search_and_chapter_lookup_stay_bound_to_their_experiment(
 
     def lookup(self: HybridRetriever, chunk_id: str, **options: Any) -> ChapterContext:
         assert self.config is expected.rag
-        assert providers.settings() is expected.llm
+        assert self.llm is expected.llm
         return rag.get_chapter_context(chunk_id, **options)
 
     monkeypatch.setattr(HybridRetriever, "search", search)
     monkeypatch.setattr(HybridRetriever, "get_context", lookup)
-    outer = first.llm.model_copy(deep=True)
-    with providers.use_llm_config(outer):
-        for expected, bound in [(first, services), (second, other), (first, services)]:
-            ideas, remediation = build_researcher_tools(expected.evolution, bound)
-            assert (
-                ideas.parameters["properties"]["top_k"]["default"] == expected.rag.retrieval.top_k
-            )
-            ideas.handler({"query": "pressure"})
-            remediation.handler({"query": "scale", "symptoms": ["HIGH_REDUNDANCY"]})
-            assert bound.get_chapter_context("idea-1").chunk_id == "idea-1"
-            with pytest.raises(KeyError):
-                bound.get_chapter_context("missing")
-            assert providers.settings() is outer
+    for expected, bound in [(first, services), (second, other), (first, services)]:
+        ideas, remediation = build_researcher_tools(expected.evolution, bound)
+        assert ideas.parameters["properties"]["top_k"]["default"] == expected.rag.retrieval.top_k
+        ideas.handler({"query": "pressure"})
+        remediation.handler({"query": "scale", "symptoms": ["HIGH_REDUNDANCY"]})
+        assert bound.get_chapter_context("idea-1").chunk_id == "idea-1"
+        with pytest.raises(KeyError):
+            bound.get_chapter_context("missing")

@@ -207,9 +207,9 @@ def default_evolution_services(config: ExperimentConfig | None = None) -> Evolut
     ):
         return EvolutionServices()
 
-    from bookalpha.rag.bound import RetrievalTools
+    from bookalpha.rag.retriever import HybridRetriever
 
-    tools = RetrievalTools(config.rag, config.llm)
+    tools = HybridRetriever(config.rag, config.llm)
     return EvolutionServices(
         search_alpha_ideas=tools.search_alpha_ideas,
         search_remediation=tools.search_remediation,

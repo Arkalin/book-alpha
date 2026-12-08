@@ -173,7 +173,7 @@ stateDiagram-v2
    - **代码硬约束**：
      - `FactorEvaluator(mode="evolution")` 强制截断行情数据 `datetime <= VALID_END_DATE`，进化模块不持有 `Test` 数据访问路径或权限。
      - **逐周期标签掩码**：对于主标签（$h=5$），`Valid` 集末尾 6 个交易日的标签强制置 `NaN`；对于诊断辅助标签（如 $h=10, 20$），任何满足 $t + h + 1$ 越过 `VALID_END_DATE` 的样本同样强制置 `NaN`，杜绝通过远期标签末端窥探 `Test` 初期行情。
-     - `Test` 集仅由独立脚本 `scripts/evaluate_test.py` 在所有 Prompt、权重、阈值与因子池冻结后执行单次评估。
+     - `Test` 集仅由独立脚本 `scripts/evaluate_test.py` 在 Prompt、已训练的模型参数、阈值、因子池和合成规则冻结后执行单次评估。滚动 RankICIR 的窗口和滞后期随配置冻结，每个交易日的组合权重按 §4.6 的规则计算。
 
 ---
 

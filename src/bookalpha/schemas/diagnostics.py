@@ -122,6 +122,18 @@ class SplitDiagnosisMetrics(_DiagnosisModel):
     distribution: DistributionAsymmetryMetrics
 
 
+class DiagnosticEvidence(_DiagnosisModel):
+    """Whether required measurements exist; false is distinct from a measured zero."""
+
+    train_primary_icir: bool = False
+    valid_primary_icir: bool = False
+    train_residual_ic: bool = False
+    valid_residual_ic: bool = False
+    train_quantile_5: bool = False
+    valid_quantile_5: bool = False
+    sandbox: bool = False
+
+
 class DiagnosisReport(_DiagnosisModel):
     factor_id: str | None = None
     split_mode: SplitMode = SplitMode.EVOLUTION
@@ -136,3 +148,4 @@ class DiagnosisReport(_DiagnosisModel):
     fitness: FitnessBreakdown
     gate: GateResult
     summary: str | None = None
+    evidence: DiagnosticEvidence | None = None

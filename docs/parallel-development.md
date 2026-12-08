@@ -21,7 +21,7 @@ python -m bookalpha.testing.demo --runs-dir runs --exp-id demo
 | M3 | `sandbox/`、`diagnostics/` | 用 `testing.market` 和 `testing.factors` 中的合法、前视示例验证沙箱及诊断；不依赖 Qlib |
 | M4 | `agents/`、`utils/`、`run_evolution.py` | 用替身走通检索、沙箱、诊断、决策和记忆；图运行时另装 `agents` |
 | M5 | `backend/`、`frontend/` | 直接读示例树、曲线及 SSE 帧；装 `.[dev,backend]` 运行 `tests/contracts/test_web.py` |
-| M6 | `run_ablations.py`、`export_report.py`、报告模板 | 用示例验证预算、入池率、原创度、分段指标和导出；绘图另装 `report` |
+| M6 | `run_ablations.py`、`export_report.py`、报告模板 | [运行实验与导出报告](m6-experiments.md)，用示例验证预算、入池率、原创度与分段指标 |
 
 表中的 Python 包在 `src/bookalpha/` 下，脚本在 `scripts/` 下。每个模块维护自己的 `tests/<模块名>/`，共用测试只验证交接条件。真实数据、书籍、索引、密钥、实验和导出结果留在本地。
 
@@ -59,6 +59,20 @@ def test_with_real_search(monkeypatch, tmp_path):
     # 真检索与上下文须指向同一索引；此测试仅在具备 M2 资源时运行。
     monkeypatch.setattr(demo.rag, "get_chapter_context", tools.get_chapter_context)
     demo.build_demo(tmp_path)
+```
+
+M4 创建实验服务时，把已解析的配置传入同一个检索器。这样两个搜索工具和原文回查共用本次实验的索引目录，嵌入与精排使用快照中的模型设置。独立脚本仍可直接调用 `bookalpha.rag.tools` 中的三个函数。
+
+```python
+from bookalpha.agents.services import EvolutionServices
+from bookalpha.rag import HybridRetriever
+
+retrieval = HybridRetriever(config.rag, config.llm)
+services = EvolutionServices(
+    search_alpha_ideas=retrieval.search_alpha_ideas,
+    search_remediation=retrieval.search_remediation,
+    get_chapter_context=retrieval.get_chapter_context,
+)
 ```
 
 反向替换时，在业务测试中将被测模块引用的 `load_market_data` 等指向 `testing.market` 对应函数。M4 的替身 `demo.run_evolution_loop(cfg, exp_id="trial")` 只接受新建的 `full`、预算 2 实验，不模拟其他消融组或恢复。M3 的替身只识别 `SPREAD`、`SCALED` 和 `LOOKAHEAD`，其他代码返回失败，不调用 `exec`。

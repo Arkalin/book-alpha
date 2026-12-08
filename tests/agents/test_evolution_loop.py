@@ -25,7 +25,7 @@ from bookalpha.agents.state import (
 from bookalpha.config import ExperimentConfig, LLMConfig, load_experiment_config
 from bookalpha.data import loader
 from bookalpha.diagnostics import engine
-from bookalpha.rag.bound import RetrievalTools
+from bookalpha.rag.retriever import HybridRetriever
 from bookalpha.sandbox import runner
 from bookalpha.schemas import (
     AgentDecision,
@@ -250,9 +250,9 @@ def offline(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> OfflineRun:
     monkeypatch.setattr(loader, "load_forward_returns", run.labeler)
     monkeypatch.setattr(runner, "execute_factor_in_sandbox", run.sandbox)
     monkeypatch.setattr(engine, "FactorEvaluator", run.evaluator_factory)
-    monkeypatch.setattr(RetrievalTools, "search_alpha_ideas", run.idea_search)
-    monkeypatch.setattr(RetrievalTools, "search_remediation", run.remediation_search)
-    monkeypatch.setattr(RetrievalTools, "get_chapter_context", run.chapter_lookup)
+    monkeypatch.setattr(HybridRetriever, "search_alpha_ideas", run.idea_search)
+    monkeypatch.setattr(HybridRetriever, "search_remediation", run.remediation_search)
+    monkeypatch.setattr(HybridRetriever, "get_chapter_context", run.chapter_lookup)
     monkeypatch.setattr(llm, "create_llm_client", run.client_factory)
     return run
 
