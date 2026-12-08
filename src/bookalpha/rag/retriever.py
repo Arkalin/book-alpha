@@ -6,7 +6,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from bookalpha.config import RAGConfig
+from bookalpha.config import LLMConfig, RAGConfig
 from bookalpha.schemas import ChapterContext, ChunkMetadata, LibraryType, RetrievalResult
 
 from . import providers
@@ -19,8 +19,11 @@ def _cached_index(path: Path, inode: int, mtime: int) -> LibraryIndex:
 
 
 class HybridRetriever:
-    def __init__(self, config: RAGConfig) -> None:
+    """Pass the resolved experiment RAG and LLM configs when injecting the three ReAct tools."""
+
+    def __init__(self, config: RAGConfig, llm: LLMConfig | None = None) -> None:
         self.config = config
+        self.llm = llm
 
     def _library(self, library: LibraryType) -> LibraryIndex:
         path = index_path(self.config, library).resolve()
@@ -65,8 +68,11 @@ class HybridRetriever:
         query = query.strip() or " ".join(symptoms or [])
         if not query:
             raise ValueError("Provide a search query or decay symptom")
-        indices = db.candidates(query, eligible, max(cfg.rerank_candidates, top_k), cfg.rrf_k)
-        scores = providers.rerank(query, [card_document(db.cards[i]) for i in indices])
+        llm = self.llm or providers.settings()
+        indices = db.candidates(
+            query, eligible, max(cfg.rerank_candidates, top_k), cfg.rrf_k, llm.embedding
+        )
+        scores = providers.rerank(query, [card_document(db.cards[i]) for i in indices], llm.rerank)
         scored = {
             i: score * (cfg.formula_list_downweight if db.cards[i].is_formula_list else 1)
             for i, score in zip(indices, scores, strict=True)
@@ -140,3 +146,38 @@ class HybridRetriever:
             next_chunks=neighbors(1),
             include_raw_formula=include_raw_formula,
         )
+
+    def search_alpha_ideas(
+        self,
+        query: str,
+        factor_family: str | None = None,
+        exclude_chapters: list[str] | None = None,
+        view: Literal["mechanism_card", "raw_chunk"] | None = None,
+        include_proxyable: bool | None = None,
+        top_k: int | None = None,
+    ) -> list[RetrievalResult]:
+        return self.search(
+            query,
+            library_type=LibraryType.ALPHA_IDEA,
+            top_k=self.config.retrieval.top_k if top_k is None else top_k,
+            factor_family=factor_family,
+            exclude_chapters=exclude_chapters,
+            view=view,
+            include_proxyable=include_proxyable,
+        )
+
+    def search_remediation(
+        self, symptoms: list[str], query: str, top_k: int | None = None
+    ) -> list[RetrievalResult]:
+        return self.search(
+            query,
+            library_type=LibraryType.REMEDIATION,
+            symptoms=symptoms,
+            top_k=self.config.retrieval.top_k if top_k is None else top_k,
+            view="mechanism_card",
+        )
+
+    def get_chapter_context(
+        self, chunk_id: str, window: int = 1, include_raw_formula: bool = True
+    ) -> ChapterContext:
+        return self.get_context(chunk_id, window=window, include_raw_formula=include_raw_formula)

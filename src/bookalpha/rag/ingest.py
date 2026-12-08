@@ -11,7 +11,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from bookalpha.config import RAGConfig
+from bookalpha.config import LLMConfig, RAGConfig
 from bookalpha.schemas import ChunkMetadata, KnowledgeCard, LibraryType
 
 from . import providers
@@ -29,9 +29,10 @@ def _card(
     library_type: LibraryType,
     chunk_id: str,
     citation: str | None,
+    llm: LLMConfig,
 ) -> KnowledgeCard:
     source = dict(book=book, chapter=chapter, page=page, library_type=library_type)
-    tags = providers.annotate(text, source)
+    tags = providers.annotate(text, source, llm)
     return KnowledgeCard.model_validate(
         {**source, **tags.model_dump(), "chunk_id": chunk_id, "citation": citation}
     )
@@ -46,11 +47,12 @@ def distill_knowledge_card(chunk: ChunkMetadata, config: RAGConfig) -> Knowledge
         library_type=chunk.library_type,
         chunk_id=chunk.chunk_id,
         citation=chunk.citation,
+        llm=providers.settings(),
     )
 
 
 def _records(
-    markdown: str, book: str, library_type: LibraryType, config: RAGConfig
+    markdown: str, book: str, library_type: LibraryType, config: RAGConfig, llm: LLMConfig
 ) -> Iterator[tuple[ChunkMetadata, KnowledgeCard]]:
     occurrences: Counter[str] = Counter()
     for chapter, page, text in passages(markdown, config.chunking):
@@ -65,6 +67,7 @@ def _records(
             page=page,
             library_type=library_type,
             chunk_id=f"{digest}-{occurrences[digest]}",
+            llm=llm,
             citation=f"{book}, {chapter}, p. {page}",
         )
         raw = card.model_dump(exclude={"applicable_regimes", "failure_modes", "text", "is_card"})
@@ -74,7 +77,9 @@ def _records(
 def chunk_markdown(
     markdown: str, *, book: str, library_type: LibraryType, config: RAGConfig
 ) -> list[ChunkMetadata]:
-    return [chunk for chunk, _ in _records(markdown, book, library_type, config)]
+    return [
+        chunk for chunk, _ in _records(markdown, book, library_type, config, providers.settings())
+    ]
 
 
 def _read_pdf(path: Path, config: RAGConfig) -> str:
@@ -91,7 +96,7 @@ def _read_pdf(path: Path, config: RAGConfig) -> str:
 
 
 def _library_records(
-    config: RAGConfig, library: LibraryType
+    config: RAGConfig, library: LibraryType, llm: LLMConfig
 ) -> Iterator[tuple[ChunkMetadata, KnowledgeCard]]:
     root = Path(getattr(config.libraries, f"{library.value}_raw_dir"))
     for path in sorted(root.rglob("*")):
@@ -102,10 +107,13 @@ def _library_records(
             if path.suffix.lower() == ".pdf"
             else path.read_text(encoding="utf-8")
         )
-        yield from _records(text, path.relative_to(root).as_posix(), library, config)
+        yield from _records(text, path.relative_to(root).as_posix(), library, config, llm)
 
 
-def build_dual_library_indexes(config: RAGConfig) -> dict[str, Path]:
+def build_dual_library_indexes(
+    config: RAGConfig, *, llm: LLMConfig | None = None
+) -> dict[str, Path]:
+    llm = llm or providers.settings()
     paths = {lib.value: index_path(config, lib) for lib in LibraryType}
     if len({path.resolve() for path in paths.values()}) != len(paths):
         raise ValueError("Each library needs its own index directory")
@@ -118,7 +126,7 @@ def build_dual_library_indexes(config: RAGConfig) -> dict[str, Path]:
             with NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
                 temp = Path(tmp.name)
             stack.callback(temp.unlink, missing_ok=True)
-            total += write_index(temp, _library_records(config, library))
+            total += write_index(temp, _library_records(config, library, llm), llm)
             staged[path] = temp
         if not total:
             raise ValueError("No book passages found. Add a PDF or Markdown source first.")

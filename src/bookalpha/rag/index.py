@@ -10,7 +10,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 import numpy as np
 
-from bookalpha.config import RAGConfig
+from bookalpha.config import LLMConfig, ModelEndpointConfig, RAGConfig
 from bookalpha.schemas import ChunkMetadata, KnowledgeCard, LibraryType
 
 from . import providers
@@ -45,17 +45,18 @@ def card_document(card: KnowledgeCard) -> str:
     )
 
 
-def write_index(path: Path, records: Iterator[tuple[ChunkMetadata, KnowledgeCard]]) -> int:
+def write_index(
+    path: Path, records: Iterator[tuple[ChunkMetadata, KnowledgeCard]], llm: LLMConfig
+) -> int:
     import faiss  # type: ignore[import-not-found,import-untyped]
 
     index = None
     documents: list[str] = []
     count = 0
-    model = providers.settings().embedding.model
 
     def add_batch() -> None:
         nonlocal index
-        vectors = providers.embed(documents)
+        vectors = providers.embed(documents, llm.embedding)
         if index is None:
             index = faiss.IndexFlatIP(vectors.shape[1])
         index.add(vectors)
@@ -79,7 +80,7 @@ def write_index(path: Path, records: Iterator[tuple[ChunkMetadata, KnowledgeCard
             add_batch()
         if index is not None:
             archive.writestr("dense.faiss", faiss.serialize_index(index).tobytes())
-        archive.writestr("embedding-model", model)
+        archive.writestr("embedding-model", llm.embedding.model)
     return count
 
 
@@ -109,10 +110,12 @@ class LibraryIndex:
             )
         self.sparse = BM25Okapi(corpus) if corpus else None
 
-    def candidates(self, query: str, eligible: set[int], k: int, rrf: int) -> list[int]:
-        if self.model != providers.settings().embedding.model:
+    def candidates(
+        self, query: str, eligible: set[int], k: int, rrf: int, embedding: ModelEndpointConfig
+    ) -> list[int]:
+        if self.model != embedding.model:
             raise ValueError("Embedding model changed. Rebuild the library indexes.")
-        vectors = providers.embed([query])
+        vectors = providers.embed([query], embedding)
         if self.dense is None or self.sparse is None:
             return []
         if vectors.shape[1] != self.dense.d:

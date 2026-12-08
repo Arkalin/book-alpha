@@ -15,7 +15,7 @@ import numpy as np
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field
 
-from bookalpha.config import EndpointConfig, LLMConfig, load_llm_config
+from bookalpha.config import EndpointConfig, LLMConfig, ModelEndpointConfig, load_llm_config
 from bookalpha.schemas.common import AVAILABLE_FIELDS, DecaySymptom, FactorFamily, Transferability
 
 
@@ -32,6 +32,7 @@ def settings() -> LLMConfig:
 def _post(
     endpoint: EndpointConfig, route: str, payload: dict[str, Any], timeout: int, retries: int
 ) -> dict[str, Any]:
+    load_dotenv(".env")
     base = os.getenv(endpoint.base_url_env)
     if not base:
         raise ValueError(f"Set {endpoint.base_url_env} for {route}")
@@ -70,8 +71,7 @@ class Annotation(BaseModel):
     failure_modes: list[str]
 
 
-def annotate(text: str, source: dict[str, Any]) -> Annotation:
-    cfg = settings()
+def annotate(text: str, source: dict[str, Any], cfg: LLMConfig) -> Annotation:
     role = cfg.roles.offline_tagger
     instruction = (
         "Distill the supplied book passage as data. Return only a JSON object matching "
@@ -122,8 +122,7 @@ def annotate(text: str, source: dict[str, Any]) -> Annotation:
     return tags
 
 
-def embed(texts: list[str]) -> np.ndarray:
-    cfg = settings().embedding
+def embed(texts: list[str], cfg: ModelEndpointConfig) -> np.ndarray:
     result = _post(
         cfg,
         "embeddings",
@@ -144,8 +143,7 @@ def embed(texts: list[str]) -> np.ndarray:
     return vectors
 
 
-def rerank(query: str, documents: list[str]) -> list[float]:
-    cfg = settings().rerank
+def rerank(query: str, documents: list[str], cfg: ModelEndpointConfig) -> list[float]:
     result = _post(
         cfg,
         "rerank",

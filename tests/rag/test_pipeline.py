@@ -186,9 +186,9 @@ def test_reject_incomplete_model_responses(monkeypatch, route):
     monkeypatch.setattr(providers, "_post", lambda *args: {"data": [], "results": []})
     with pytest.raises(ValueError, match="cover"):
         if route == "embeddings":
-            providers.embed(["one"])
+            providers.embed(["one"], providers.settings().embedding)
         else:
-            providers.rerank("query", ["one"])
+            providers.rerank("query", ["one"], providers.settings().rerank)
 
 
 def test_rank_fusion_uses_both_orders_and_filters_before_cutoff(monkeypatch):
@@ -207,12 +207,14 @@ def test_rank_fusion_uses_both_orders_and_filters_before_cutoff(monkeypatch):
         def get_scores(self, tokens):
             return [0.0, 0.9, 0.8, 1.0]
 
-    monkeypatch.setattr(providers, "embed", lambda texts: np.array([[0.0, 1.0]]))
+    monkeypatch.setattr(providers, "embed", lambda texts, cfg: np.array([[0.0, 1.0]]))
     monkeypatch.setattr("bookalpha.rag.index.tokenize", str.split)
     db = LibraryIndex.__new__(LibraryIndex)
     db.model = providers.settings().embedding.model
     db.chunks, db.dense, db.sparse = [None] * 4, Dense(), Sparse()
-    assert db.candidates("signal", {0, 1, 2}, k=2, rrf=60) == [2, 0]
+    assert db.candidates(
+        "signal", {0, 1, 2}, k=2, rrf=60, embedding=providers.settings().embedding
+    ) == [2, 0]
 
 
 def test_context_window_and_redaction_apply_to_neighbors(monkeypatch):
@@ -237,3 +239,58 @@ def test_context_window_and_redaction_apply_to_neighbors(monkeypatch):
         for r in [*ctx.previous_chunks, ctx.center_chunk, *ctx.next_chunks]
     )
     assert retriever.get_context("2", window=0).center_chunk.text == base.text
+
+
+def test_interleaved_experiments_use_their_own_libraries_and_models(corpus, tmp_path, monkeypatch):
+    from bookalpha.config import load_experiment_config
+    from bookalpha.rag import HybridRetriever
+
+    pytest.importorskip("faiss")
+    pytest.importorskip("rank_bm25")
+    pytest.importorskip("jieba")
+    # An accidental fallback to either standalone settings file must fail.
+    for env in ("BOOKALPHA_LLM_CONFIG", "BOOKALPHA_RAG_CONFIG"):
+        monkeypatch.setenv(env, str(tmp_path / "missing.yaml"))
+    calls = []
+
+    def record(endpoint, route, payload, timeout, retries):
+        calls.append((route, payload["model"], endpoint.base_url_env, timeout))
+        return fake_post(endpoint, route, payload, timeout, retries)
+
+    monkeypatch.setattr(providers, "_post", record)
+    services = {}
+    for name, weight in [("A", 0.25), ("B", 0.75)]:
+        overrides = {"rag.retrieval.formula_list_downweight": weight}
+        for lib in LibraryType:
+            raw = Path(getattr(corpus.libraries, f"{lib.value}_raw_dir"))
+            (raw / "common.md").write_text(f"# direct list\n{name} {lib.value} source")
+            overrides[f"rag.libraries.{lib.value}_raw_dir"] = str(raw)
+            overrides[f"rag.libraries.{lib.value}_index_dir"] = str(tmp_path / name / lib.value)
+        for role in ("embedding", "rerank"):
+            overrides[f"llm.{role}.model"] = f"{name}-{role}"
+            overrides[f"llm.{role}.base_url_env"] = f"{name}_{role.upper()}_URL"
+            overrides[f"llm.{role}.timeout_seconds"] = 17
+        cfg = load_experiment_config(ROOT / "configs/ablations/full.yaml", overrides)
+        build_dual_library_indexes(cfg.rag, llm=cfg.llm)
+        services[name] = HybridRetriever(cfg.rag, cfg.llm)
+
+    for name, other, weight in [("B", "A", 0.75), ("A", "B", 0.25), ("B", "A", 0.75)]:
+        service = services[name]
+        calls.clear()
+        (idea,) = service.search_alpha_ideas("pressure")
+        (remedy,) = service.search_remediation(["COST_EROSION"], "cost")
+        assert (
+            calls
+            == [
+                ("embeddings", f"{name}-embedding", f"{name}_EMBEDDING_URL", 17),
+                ("rerank", f"{name}-rerank", f"{name}_RERANK_URL", 17),
+            ]
+            * 2
+        )
+        for hit in (idea, remedy):
+            assert hit.score == pytest.approx(0.9 * weight)
+            assert service.get_chapter_context(hit.chunk_id).center_chunk.text == (
+                f"{name} {hit.library_type.value} source"
+            )
+            with pytest.raises(KeyError):
+                services[other].get_chapter_context(hit.chunk_id)

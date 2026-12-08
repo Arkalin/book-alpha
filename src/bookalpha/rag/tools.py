@@ -6,7 +6,7 @@ import os
 from typing import Literal
 
 from bookalpha.config import load_rag_config
-from bookalpha.schemas import ChapterContext, LibraryType, RetrievalResult
+from bookalpha.schemas import ChapterContext, RetrievalResult
 
 from .retriever import HybridRetriever
 
@@ -23,9 +23,8 @@ def search_alpha_ideas(
     include_proxyable: bool = True,
     top_k: int = 5,
 ) -> list[RetrievalResult]:
-    return _retriever().search(
+    return _retriever().search_alpha_ideas(
         query,
-        library_type=LibraryType.ALPHA_IDEA,
         top_k=top_k,
         factor_family=factor_family,
         exclude_chapters=exclude_chapters,
@@ -35,18 +34,12 @@ def search_alpha_ideas(
 
 
 def search_remediation(symptoms: list[str], query: str, top_k: int = 5) -> list[RetrievalResult]:
-    return _retriever().search(
-        query,
-        library_type=LibraryType.REMEDIATION,
-        symptoms=symptoms,
-        top_k=top_k,
-        view="mechanism_card",
-    )
+    return _retriever().search_remediation(symptoms, query, top_k)
 
 
 def get_chapter_context(
     chunk_id: str, window: int = 1, include_raw_formula: bool = True
 ) -> ChapterContext:
-    return _retriever().get_context(
+    return _retriever().get_chapter_context(
         chunk_id, window=window, include_raw_formula=include_raw_formula
     )
