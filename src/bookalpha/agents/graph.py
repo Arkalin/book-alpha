@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
+from bookalpha.config import save_config_snapshot
 from bookalpha.schemas import (
     AgentDecision,
     CriticDecision,
@@ -20,15 +22,19 @@ from bookalpha.schemas import (
     NodePayload,
     NodeStatus,
     RevisionPlan,
+    RunManifest,
+    RunPayload,
     SplitMode,
 )
 from bookalpha.utils.diff import compute_code_diff
+from bookalpha.utils.usage import save_usage_summary
 
 from .memory import (
     aggregate_chapter_coverage,
     append_evolution_node,
     append_experience_entry,
     record_chapter_coverage,
+    save_manifest,
     update_chapter_coverage,
 )
 from .roles import run_coder, run_critic, run_diagnostician, run_researcher
@@ -62,6 +68,8 @@ def _load_runtime_context(
     mode = SplitMode.EVOLUTION
     df = services.load_market_data(base, mode=mode)
     alpha158 = services.load_alpha158(base, mode=mode)
+    if not df.index.equals(alpha158.index):
+        raise ValueError("Market data and Alpha158 indexes are misaligned")
     valid_end = base.splits.valid.end_date if base.labels.enforce_valid_end_mask else None
     return RuntimeContext(
         exp_id=exp_id,
@@ -201,6 +209,9 @@ class _SeedRun:
         if self.persist:
             append_evolution_node(self.ctx.run_dir, node)
         self.ctx.nodes.append(node)
+        # Count the evaluation only after its node is available for recovery.
+        if node.diagnosis is not None:
+            self.ctx.evaluated += 1
         if accepted_signal is not None:
             self.ctx.pool_factors[node.node_id] = accepted_signal
 
@@ -479,12 +490,11 @@ def build_evolution_graph(
             alpha158_factors=ctx.alpha158_factors,
             sandbox_report=sandbox_report,
         )
-        ctx.evaluated += 1
         iteration = state.get("iteration", 0)
         fitness = report.fitness.total_score
         if report.gate.passed:
             action, status = AgentDecision.ACCEPT, NodeStatus.ACCEPTED
-        elif iteration >= evolution.max_iter_per_seed - 1 or ctx.evaluated >= evolution.budget:
+        elif iteration >= evolution.max_iter_per_seed - 1 or ctx.evaluated + 1 >= evolution.budget:
             action, status = AgentDecision.ABANDON, NodeStatus.ABANDONED
         else:
             best_fitness = state.get("best_fitness")
@@ -640,7 +650,187 @@ def build_evolution_graph(
     )
 
 
-def run_evolution_loop(config: ExperimentConfig, *, exp_id: str, resume: bool = False) -> Path:
-    raise NotImplementedError(
-        "bookalpha.agents.graph.run_evolution_loop is not implemented yet (planned for M4)."
+def _infer_resume_node_id(
+    nodes: Sequence[EvolutionNode], *, max_iter_per_seed: int, evaluated: int, budget: int
+) -> str | None:
+    """Return the latest durable evaluation of the last seed if it can still refine."""
+    if not nodes or evaluated >= budget:
+        return None
+    last = nodes[-1]
+    if last.status in (NodeStatus.ACCEPTED, NodeStatus.ABANDONED):
+        return None
+    latest_evaluated = next(
+        (
+            node
+            for node in reversed(nodes)
+            if node.seed_id == last.seed_id and node.diagnosis is not None
+        ),
+        None,
     )
+    if (
+        latest_evaluated is not None
+        and latest_evaluated.status in (NodeStatus.REFINED, NodeStatus.REVERTED)
+        and latest_evaluated.iteration < max_iter_per_seed - 1
+    ):
+        return latest_evaluated.node_id
+    return None
+
+
+def _save_run_summaries(ctx: RuntimeContext) -> None:
+    assert ctx.usage is not None and ctx.coverage is not None
+    save_usage_summary(ctx.usage, ctx.run_dir / "usage.json")
+    update_chapter_coverage(ctx.run_dir, ctx.coverage)
+
+
+def _save_run_manifest(
+    ctx: RuntimeContext,
+    *,
+    status: Literal["running", "paused", "failed", "completed"],
+    last_event_id: str,
+    resume_from_node_id: str | None = None,
+) -> None:
+    save_manifest(
+        ctx.run_dir,
+        RunManifest(
+            exp_id=ctx.exp_id,
+            ablation_name=ctx.config.evolution.ablation_name,
+            is_mock=False,
+            status=status,
+            budget=ctx.config.evolution.budget,
+            evaluated=ctx.evaluated,
+            last_event_id=last_event_id,
+            resume_from_node_id=resume_from_node_id,
+        ),
+    )
+
+
+def _finish_run(
+    ctx: RuntimeContext,
+    *,
+    status: Literal["paused", "failed", "completed"],
+    message: str = "",
+    resume_from_node_id: str | None = None,
+) -> None:
+    _save_run_summaries(ctx)
+    event = ctx.emit_event(
+        stage="finish",
+        payload=RunPayload(
+            status=status, budget=ctx.config.evolution.budget, evaluated=ctx.evaluated
+        ),
+        message=message,
+    )
+    _save_run_manifest(
+        ctx, status=status, last_event_id=event.event_id, resume_from_node_id=resume_from_node_id
+    )
+
+
+def _run_evolution_loop(
+    config: ExperimentConfig,
+    *,
+    exp_id: str,
+    resume: bool = False,
+    services: EvolutionServices | None = None,
+    on_event: EventCallback | None = None,
+) -> Path:
+    if (
+        not exp_id.strip()
+        or exp_id in {".", ".."}
+        or any(character in exp_id for character in "/\\\0")
+        or Path(exp_id).name != exp_id
+    ):
+        raise ValueError("exp_id must be a single directory name")
+    evolution = config.evolution
+    budget = evolution.budget
+    if budget <= 0:
+        raise ValueError("Evolution budget must be positive")
+    run_dir = Path(config.base.paths.runs_dir) / exp_id
+    if resume:
+        raise NotImplementedError("Node-level resume recovery will be implemented in Task 5.2.")
+    if run_dir.exists():
+        raise FileExistsError(f"Run directory already exists: {run_dir}")
+
+    resolved_services = services or default_evolution_services()
+    ctx = _load_runtime_context(
+        config, resolved_services, exp_id=exp_id, run_dir=run_dir, on_event=on_event
+    )
+    run_dir.mkdir(parents=True, exist_ok=False)
+    save_config_snapshot(config, run_dir / "config_snapshot.yaml")
+    start = ctx.emit_event(
+        stage="start", payload=RunPayload(status="running", budget=budget, evaluated=0)
+    )
+    _save_run_summaries(ctx)
+    _save_run_manifest(ctx, status="running", last_event_id=start.event_id)
+
+    seed_index = 1
+    consecutive_non_evaluated = 0
+    last_event_id = start.event_id
+    try:
+        graph = build_evolution_graph(
+            config, services=resolved_services, on_event=on_event, context=ctx
+        )
+        while ctx.evaluated < budget:
+            initial_state: SeedGraphState = {
+                "seed_index": seed_index,
+                "seed_id": format_seed_id(seed_index),
+                "exploration_mode": schedule_exploration_mode_for_seed(
+                    seed_index,
+                    evolution.exploration_quotas,
+                    random_seed=config.base.random_seed,
+                    use_idea_rag=evolution.use_idea_rag,
+                ),
+                "resume_mid_seed": False,
+                "iteration": 0,
+                "critic_attempt": 0,
+                "coder_attempt": 0,
+                "parent_id": None,
+                "base_node_id": None,
+                "reverted_from": None,
+                "critic_feedback_history": [],
+                "sandbox_feedback_history": [],
+                "seed_nodes": [],
+                "seed_evaluated_delta": 0,
+                "candidate_signal_accepted": False,
+            }
+            result: SeedGraphState = graph.invoke(
+                initial_state,
+                config={"configurable": {"runtime_context": ctx, "persist_artifacts": True}},
+            )
+            if result.get("seed_evaluated_delta", 0) > 0:
+                consecutive_non_evaluated = 0
+            else:
+                consecutive_non_evaluated += 1
+
+            last_event_id = result.get("last_event_id") or last_event_id
+            _save_run_summaries(ctx)
+            _save_run_manifest(ctx, status="running", last_event_id=last_event_id)
+            if consecutive_non_evaluated >= 5 and ctx.evaluated < budget:
+                break
+            seed_index += 1
+    except (KeyboardInterrupt, Exception) as error:
+        interrupted = isinstance(error, KeyboardInterrupt)
+        _finish_run(
+            ctx,
+            status="paused" if interrupted else "failed",
+            message=str(error) or type(error).__name__,
+            resume_from_node_id=_infer_resume_node_id(
+                ctx.nodes,
+                max_iter_per_seed=evolution.max_iter_per_seed,
+                evaluated=ctx.evaluated,
+                budget=budget,
+            ),
+        )
+        raise
+
+    if ctx.evaluated < budget:
+        message = (
+            "Circuit breaker tripped: 5 consecutive seeds finished without any valid evaluation."
+        )
+        _finish_run(ctx, status="failed", message=message)
+        raise RuntimeError(message)
+    _finish_run(ctx, status="completed")
+    return run_dir
+
+
+def run_evolution_loop(config: ExperimentConfig, *, exp_id: str, resume: bool = False) -> Path:
+    """Run an evolution experiment and return its artifact directory."""
+    return _run_evolution_loop(config, exp_id=exp_id, resume=resume)
