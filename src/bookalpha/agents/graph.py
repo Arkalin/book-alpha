@@ -130,6 +130,16 @@ def _closes_seed(node: EvolutionNode) -> bool:
     )
 
 
+def _decision_status(node: EvolutionNode) -> NodeStatus:
+    return NodeStatus.ABANDONED if node.action == AgentDecision.ABANDON else node.status
+
+
+def _gate_payload(report: DiagnosisReport) -> GatePayload:
+    return GatePayload(
+        gate=GateSummary(passed=report.gate.passed, reasons=list(report.gate.reasons))
+    )
+
+
 def _replace_persisted_node(run_dir: Path, replacement: EvolutionNode) -> None:
     nodes = load_evolution_tree(run_dir)
     if not any(node.node_id == replacement.node_id for node in nodes):
@@ -328,7 +338,12 @@ class _SeedRun:
         update = self.persist_node(node, accepted_signal=accepted_signal)
         if node.action != AgentDecision.REFINE:
             self.record_experience(node)
-        update["last_event_id"] = self.emit("decision", "diagnostics", node.node_id, node.status)
+        # A gate callback can interrupt the run. Publish only after the evaluation is durable.
+        assert node.diagnosis is not None
+        self.emit("diagnosing", "diagnostics", node.node_id, _gate_payload(node.diagnosis))
+        update["last_event_id"] = self.emit(
+            "decision", "diagnostics", node.node_id, _decision_status(node)
+        )
         return update
 
     def abandon_evaluation(self, node: EvolutionNode, *, lesson: str) -> SeedGraphState:
@@ -575,33 +590,37 @@ def build_evolution_graph(
         fitness = report.fitness.total_score
         if report.gate.passed:
             action, status = AgentDecision.ACCEPT, NodeStatus.ACCEPTED
-        elif iteration >= evolution.max_iter_per_seed - 1 or ctx.evaluated + 1 >= evolution.budget:
-            action, status = AgentDecision.ABANDON, NodeStatus.ABANDONED
         else:
             best_fitness = state.get("best_fitness")
             degraded = iteration > 0 and best_fitness is not None and fitness < best_fitness
-            action = AgentDecision.REFINE
-            status = NodeStatus.REVERTED if degraded else NodeStatus.REFINED
+            exhausted = (
+                iteration + 1 >= evolution.max_iter_per_seed
+                or ctx.evaluated + 1 >= evolution.budget
+            )
+            action = AgentDecision.ABANDON if exhausted else AgentDecision.REFINE
+            status = NodeStatus.ABANDONED if exhausted else NodeStatus.REFINED
+            if degraded:
+                status = NodeStatus.REVERTED
         node = run.make_node(
             action=action, status=status, sandbox_report=sandbox_report, diagnosis=report
         )
 
-        gate = GateSummary(passed=report.gate.passed, reasons=list(report.gate.reasons))
         update: SeedGraphState = {
             "diagnosis": report,
             "current_node_id": node_id,
             "seed_evaluated_delta": state.get("seed_evaluated_delta", 0) + 1,
-            "candidate_signal_accepted": gate.passed,
-            "last_event_id": run.emit("diagnosing", "diagnostics", node_id, GatePayload(gate=gate)),
+            "candidate_signal_accepted": report.gate.passed,
         }
         if status in (NodeStatus.ACCEPTED, NodeStatus.REFINED):
             update["best_node_id"] = node_id
             update["best_fitness"] = fitness
             update["best_code"] = node.code
-        accepted_signal = (signal * report.signal_sign).rename(node_id) if gate.passed else None
+        accepted_signal = (
+            (signal * report.signal_sign).rename(node_id) if report.gate.passed else None
+        )
         update.update(run.finalize_evaluation(node, accepted_signal=accepted_signal))
         if action != AgentDecision.REFINE:
-            update["terminal_status"] = status
+            update["terminal_status"] = _decision_status(node)
         return update
 
     def diagnostician(state: SeedGraphState, config: RunnableConfig) -> SeedGraphState:
@@ -801,17 +820,24 @@ def _load_resume_metadata(
     if manifest.is_mock:
         raise ValueError("Cannot resume a mock run with the production evolution driver.")
     snapshot = load_experiment_config(snapshot_path)
-    for field, current, saved in (
-        ("ablation_name", config.evolution.ablation_name, snapshot.evolution.ablation_name),
-        ("splits", config.base.splits, snapshot.base.splits),
-        ("random_seed", config.base.random_seed, snapshot.base.random_seed),
-    ):
-        if current != saved:
-            raise ValueError(f"Cannot resume: {field} does not match config_snapshot.yaml")
+    # Only the evaluation budget can change, and only upwards.
+    current = config.model_dump(exclude={"evolution": {"budget"}})
+    saved = snapshot.model_dump(exclude={"evolution": {"budget"}})
+    if current != saved:
+        field_path: list[str] = []
+        while isinstance(current, dict) and isinstance(saved, dict):
+            field = next(key for key in current if current[key] != saved[key])
+            field_path.append(field)
+            current, saved = current[field], saved[field]
+        raise ValueError(
+            f"Cannot resume: {'.'.join(field_path)} does not match config_snapshot.yaml"
+        )
     if config.evolution.budget < manifest.evaluated:
         raise ValueError(
             f"Cannot resume: budget is below {manifest.evaluated} manifest evaluations"
         )
+    if config.evolution.budget < snapshot.evolution.budget:
+        raise ValueError("Cannot resume: budget cannot decrease from config_snapshot.yaml")
     return manifest, snapshot
 
 
@@ -863,20 +889,38 @@ def _rebuild_accepted_pool(ctx: RuntimeContext) -> None:
         ctx.pool_factors[node.node_id] = (signal * node.diagnosis.signal_sign).rename(node.node_id)
 
 
-def _reconcile_completed_progress(ctx: RuntimeContext, events: Sequence[EventRecord]) -> None:
+def _reconcile_progress(ctx: RuntimeContext, events: Sequence[EventRecord]) -> None:
     assert ctx.coverage is not None
     coverage_updated_at = ctx.coverage.updated_at
+    gates = {event.node_id for event in events if event.event_type == "gate_evaluated"}
+    lessons = {entry.node_id for entry in ctx.experiences}
     decisions = {
         event.node_id: event.payload.status
         for event in events
         if event.stage == "decision" and isinstance(event.payload, NodePayload)
     }
+    evaluated = 0
     for node in ctx.nodes:
         if node.created_at is not None and (
             coverage_updated_at is None or node.created_at > coverage_updated_at
         ):
             _record_node_coverage(ctx, node)
-        status = NodeStatus.ABANDONED if node.action == AgentDecision.ABANDON else node.status
+        if node.diagnosis is not None:
+            evaluated += 1
+            if _closes_seed(node) and node.node_id not in lessons:
+                family = _resume_factor_family(ctx, node.seed_id, {node.node_id}, events)
+                run = _SeedRun({"seed_id": node.seed_id, "factor_family": family}, ctx, True, None)
+                run.record_experience(node)
+            if node.node_id not in gates:
+                ctx.emit_event(
+                    stage="diagnosing",
+                    role="diagnostics",
+                    seed_id=node.seed_id,
+                    node_id=node.node_id,
+                    payload=_gate_payload(node.diagnosis),
+                    message="Recovered gate from the evolution tree.",
+                )
+        status = _decision_status(node)
         saved = decisions.get(node.node_id)
         if saved is None or (status == NodeStatus.ABANDONED and saved != status):
             ctx.emit_event(
@@ -884,7 +928,7 @@ def _reconcile_completed_progress(ctx: RuntimeContext, events: Sequence[EventRec
                 role="diagnostics",
                 seed_id=node.seed_id,
                 node_id=node.node_id,
-                payload=NodePayload(status=status, evaluated=ctx.evaluated),
+                payload=NodePayload(status=status, evaluated=evaluated),
                 message="Recovered decision from the evolution tree.",
             )
 
@@ -1083,9 +1127,8 @@ def _run_locked_evolution_loop(
     else:
         events = _restore_run_progress(ctx, manifest)
         _rebuild_accepted_pool(ctx)
-        if ctx.evaluated >= budget:
-            _reconcile_completed_progress(ctx, events)
-        else:
+        _reconcile_progress(ctx, events)
+        if ctx.evaluated < budget:
             initial_state = _resume_seed_state(ctx, manifest, events)
         if manifest.status == "paused":
             consecutive_non_evaluated = _trailing_empty_seeds(

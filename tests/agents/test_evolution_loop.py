@@ -638,23 +638,45 @@ def test_callbacks_and_manifests_follow_durable_artifacts(
         )
 
 
-def test_fault_before_persisting_a_diagnosed_node_keeps_budget_in_sync(offline: OfflineRun) -> None:
-    config = offline.config(budget=1)
-    offline.script(codes=[factors.SCALED])
+@pytest.mark.parametrize("budget", [1, 2])
+def test_gate_callback_failure_does_not_repeat_evaluation(offline: OfflineRun, budget: int) -> None:
+    config = offline.config(budget=budget)
+    offline.script(codes=[factors.SPREAD, factors.SCALED], revisions=[_revision()])
     error = RuntimeError("event consumer failed during diagnosis")
 
     def on_event(event: EventRecord) -> None:
         if event.stage == "diagnosing":
+            (node,) = memory.load_evolution_tree(offline.run_dir)
+            assert node.node_id == event.node_id and node.diagnosis == offline.reports[0]
             raise error
 
     with pytest.raises(RuntimeError) as raised:
         graph._run_evolution_loop(config, exp_id=EXP_ID, on_event=on_event)
 
     assert raised.value is error
-    assert memory.load_evolution_tree(offline.run_dir) == []
-    assert offline.reports
-    assert _terminal_checkpoint(offline.run_dir, "failed", evaluated=0).resume_from_node_id is None
+    (first,) = memory.load_evolution_tree(offline.run_dir)
+    manifest = _terminal_checkpoint(offline.run_dir, "failed", evaluated=1)
+    assert manifest.resume_from_node_id == (first.node_id if budget > 1 else None)
     assert load_usage_summary(offline.run_dir / "usage.json").total_requests == 3
+
+    graph.run_evolution_loop(config, exp_id=EXP_ID, resume=True)
+
+    nodes = memory.load_evolution_tree(offline.run_dir)
+    assert (
+        len(offline.reports)
+        == len(nodes)
+        == memory.load_manifest(offline.run_dir).evaluated
+        == budget
+    )
+    assert nodes[0] == first and nodes[-1].seed_id == first.seed_id
+    events = memory.load_events(offline.run_dir)
+    assert [e.stage for e in events if e.node_id == first.node_id][-2:] == [
+        "diagnosing",
+        "decision",
+    ]
+    assert [e.node_id for e in events if e.event_type == "gate_evaluated"] == [
+        node.node_id for node in nodes
+    ]
 
 
 def _saved_artifacts(run_dir: Path) -> dict[Path, tuple[bytes, int]]:
@@ -950,7 +972,20 @@ def test_resume_requires_run_metadata(offline: OfflineRun, missing: str) -> None
     offline.market_loader.assert_not_called()
 
 
-@pytest.mark.parametrize("field", ["ablation_name", "splits", "random_seed", "budget", "exp_id"])
+@pytest.mark.parametrize(
+    "field",
+    [
+        "ablation_name",
+        "splits",
+        "random_seed",
+        "budget",
+        "exp_id",
+        "min_valid_rank_ic",
+        "embedding.model",
+        "alpha_idea_index_dir",
+        "max_iter_per_seed",
+    ],
+)
 def test_resume_rejects_incompatible_metadata_without_writes(
     offline: OfflineRun, field: str
 ) -> None:
@@ -965,10 +1000,20 @@ def test_resume_rejects_incompatible_metadata_without_writes(
         config.base.random_seed += 1
     elif field == "budget":
         config.evolution.budget = 1
-    else:
+    elif field == "exp_id":
         manifest = memory.load_manifest(offline.run_dir)
         manifest.exp_id = "different-run"
         memory.save_manifest(offline.run_dir, manifest)
+    else:
+        config.evolution.budget += 1
+        if field == "min_valid_rank_ic":
+            config.evolution.gate.min_valid_rank_ic = 0.9
+        elif field == "embedding.model":
+            config.llm.embedding.model = "different-model"
+        elif field == "alpha_idea_index_dir":
+            config.rag.libraries.alpha_idea_index_dir = "different-index"
+        else:
+            config.evolution.max_iter_per_seed += 1
     offline.market_loader.reset_mock()
     before = _saved_artifacts(offline.run_dir)
 
@@ -1050,6 +1095,20 @@ def test_resume_snapshot_write_failure_preserves_previous_metadata(
     assert _saved_artifacts(run_dir) == before
 
 
+def test_resume_rejects_budget_decrease_even_above_evaluated(offline: OfflineRun) -> None:
+    config = offline.config(budget=3)
+    offline.script(codes=[factors.SCALED, KeyboardInterrupt()])
+    with pytest.raises(KeyboardInterrupt):
+        graph.run_evolution_loop(config, exp_id=EXP_ID)
+    before = _saved_artifacts(offline.run_dir)
+    offline.market_loader.reset_mock()
+    config.evolution.budget = 2
+    with pytest.raises(ValueError, match="budget"):
+        graph.run_evolution_loop(config, exp_id=EXP_ID, resume=True)
+    offline.market_loader.assert_not_called()
+    assert _saved_artifacts(offline.run_dir) == before
+
+
 def test_resume_reconciles_budget_with_nodes_durable_ahead_of_manifest(offline: OfflineRun) -> None:
     config = offline.config(budget=2)
     offline.script(codes=[factors.SCALED, factors.SCALED])
@@ -1064,7 +1123,7 @@ def test_resume_reconciles_budget_with_nodes_durable_ahead_of_manifest(offline: 
     offline.sandbox.reset_mock()
 
     smaller_budget = offline.config(budget=1)
-    with pytest.raises(ValueError, match="budget.*2 persisted evaluations"):
+    with pytest.raises(ValueError, match="budget cannot decrease"):
         graph.run_evolution_loop(smaller_budget, exp_id=EXP_ID, resume=True)
     assert _saved_artifacts(run_dir) == before
 
@@ -1273,13 +1332,17 @@ def test_resume_at_budget_recovers_missing_coverage_and_decision(
             graph.run_evolution_loop(config, exp_id=EXP_ID)
     (accepted,) = memory.load_evolution_tree(run_dir)
     before = memory.load_events(run_dir)
-    assert accepted.status == NodeStatus.ACCEPTED and before[-1].stage == "diagnosing"
+    assert accepted.status == NodeStatus.ACCEPTED and before[-1].stage == "sandbox"
     offline.sandbox.reset_mock()
 
     graph.run_evolution_loop(config, exp_id=EXP_ID, resume=True)
 
     offline.sandbox.assert_called_once()
-    decision, finish = memory.load_events(run_dir)[len(before) :]
+    gate, decision, finish = memory.load_events(run_dir)[len(before) :]
+    assert gate.event_type == "gate_evaluated" and gate.node_id == accepted.node_id
+    assert gate.payload.gate.passed
+    (lesson,) = memory.load_experience_memory(run_dir)
+    assert lesson.node_id == accepted.node_id and lesson.factor_family == FactorFamily.REVERSAL
     assert decision.stage == "decision" and decision.node_id == accepted.node_id
     assert decision.payload == NodePayload(status=NodeStatus.ACCEPTED, evaluated=1)
     assert finish.payload == RunPayload(status="completed", budget=1, evaluated=1)

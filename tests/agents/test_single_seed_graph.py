@@ -685,6 +685,33 @@ def test_failing_gate_abandons_with_a_single_evaluation(offline: OfflineSeed, li
     offline.assert_artifacts()
 
 
+@pytest.mark.parametrize("limit", ["iteration", "budget"])
+def test_terminal_degradation_is_still_a_revert(offline: OfflineSeed, limit: str) -> None:
+    evolution = offline.ctx.config.evolution
+    if limit == "iteration":
+        evolution.max_iter_per_seed = 2
+    else:
+        evolution.budget = 2
+    offline.script(
+        code=(factors.SPREAD, factors.SCALED),
+        reviews=(CriticDecision.APPROVE, CriticDecision.APPROVE),
+        plans=(_plan(),),
+    )
+    offline.evaluations((0.5, False, 1), (0.25, False, 1))
+
+    state = offline.run()
+
+    best, reverted = offline.ctx.nodes
+    assert reverted.status == NodeStatus.REVERTED and reverted.action == AgentDecision.ABANDON
+    assert state["best_node_id"] == best.node_id
+    assert (
+        state["terminal_status"] == _decision_statuses(offline.events)[-1] == NodeStatus.ABANDONED
+    )
+    assert offline.ctx.experiences[-1].outcome == NodeStatus.REVERTED
+    assert offline.ctx.evaluated == 2
+    offline.assert_artifacts()
+
+
 def test_diagnostician_abandons_reverted_node_without_duplicating_its_lesson(
     offline: OfflineSeed,
 ) -> None:
