@@ -24,9 +24,9 @@
 
 ## 5. Outer Experiment Loop, Ablations, Fault Handling & Node-Level Resume
 
-- [ ] 5.1 Implement `run_evolution_loop(config: ExperimentConfig, *, exp_id: str, resume: bool = False) -> Path` in `src/bookalpha/agents/graph.py` (preserving exact signature parity with `bookalpha.testing.demo.run_evolution_loop`), covering `exp_id` validation, `SplitMode.EVOLUTION` data/label/Alpha158 loading, `config_snapshot.yaml` export, budget counting strictly on Valid evaluations, four-way ablation behavior (`full`, `no_rag`, `no_evolution`, `no_diagnosis`), durable checkpoint ordering (nodes/events before manifest), fail-fast persistence on exhausted LLM retries and `KeyboardInterrupt` (`paused`), and the 5-consecutive non-evaluated seed circuit breaker.
-- [ ] 5.2 Implement node-level `--resume` recovery in `run_evolution_loop` (snapshot compatibility validation, idempotent completed-run check, reloading tree/memory/coverage/usage/event sequence, rebuilding `pool_factors` by re-executing previously `ACCEPTED` nodes in the sandbox scaled by `signal_sign`, and resuming unfinished `REFINED`/`REVERTED` seeds from `resume_from_node_id` or advancing to the next seed).
-- [ ] 5.3 Add comprehensive offline pipeline tests in `tests/agents/test_evolution_loop.py` covering all 4 ablation configs (`full`, `no_rag`, `no_evolution`, `no_diagnosis`), budget enforcement with Critic/Sandbox failures, Keep-or-Revert branching and `code_diff` verification, mid-seed and post-crash `--resume` recovery (including `pool_factors` rebuild and config-mismatch rejection), exhausted LLM failure checkpointing, circuit-breaker trip, and `on_event` live callback ordering; verify `pytest tests/agents/test_evolution_loop.py` passes.
+- [x] 5.1 Implement `run_evolution_loop(config: ExperimentConfig, *, exp_id: str, resume: bool = False) -> Path` in `src/bookalpha/agents/graph.py` (preserving exact signature parity with `bookalpha.testing.demo.run_evolution_loop`), covering `exp_id` validation, `SplitMode.EVOLUTION` data/label/Alpha158 loading, `config_snapshot.yaml` export, budget counting strictly on Valid evaluations, four-way ablation behavior (`full`, `no_rag`, `no_evolution`, `no_diagnosis`), durable checkpoint ordering (nodes/events before manifest), fail-fast persistence on exhausted LLM retries and `KeyboardInterrupt` (`paused`), and the 5-consecutive non-evaluated seed circuit breaker.
+- [x] 5.2 Implement node-level `--resume` recovery in `run_evolution_loop` (snapshot compatibility validation, idempotent completed-run check, reloading tree/memory/coverage/usage/event sequence, rebuilding `pool_factors` by re-executing previously `ACCEPTED` nodes in the sandbox scaled by `signal_sign`, and resuming unfinished `REFINED`/`REVERTED` seeds from `resume_from_node_id` or advancing to the next seed).
+- [x] 5.3 Add comprehensive offline pipeline tests in `tests/agents/test_evolution_loop.py` covering all 4 ablation configs (`full`, `no_rag`, `no_evolution`, `no_diagnosis`), budget enforcement with Critic/Sandbox failures, Keep-or-Revert branching and `code_diff` verification, mid-seed and post-crash `--resume` recovery (including `pool_factors` rebuild and config-mismatch rejection), exhausted LLM failure checkpointing, circuit-breaker trip, and `on_event` live callback ordering; verify `pytest tests/agents/test_evolution_loop.py` passes.
 
 ## 6. CLI Entry Point (`scripts/run_evolution.py`)
 
@@ -34,7 +34,7 @@
 
 ## 7. Cross-Cutting Contract, Quality & Packaging Verification
 
-- [ ] 7.1 Verify zero production imports of `bookalpha.testing`, verify `hatchling` wheel packaging includes `bookalpha/agents/prompts/v1/*.md`, and run `ruff check .`, `mypy`, `python -m pytest -ra`, and `git diff --check`; confirm all checks pass cleanly with `docs/design.md`, `README.md`, `pyproject.toml`, `src/bookalpha/config.py`, and `src/bookalpha/schemas/` untouched.
+- [x] 7.1 Verify zero production imports of `bookalpha.testing`, verify `hatchling` wheel packaging includes `bookalpha/agents/prompts/v1/*.md`, and run `ruff check .`, `mypy`, `python -m pytest -ra`, and `git diff --check`; confirm all checks pass cleanly with `docs/design.md`, `README.md`, `pyproject.toml`, `src/bookalpha/config.py`, and `src/bookalpha/schemas/` untouched.
 
 ## Workflow follow-up
 
