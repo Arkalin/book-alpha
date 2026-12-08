@@ -15,11 +15,16 @@ from backend.app.main import create_app  # noqa: E402
 
 from bookalpha.schemas import (  # noqa: E402
     BacktestSummary,
+    ChapterContext,
     ChapterCoverage,
+    ChunkMetadata,
     EventRecord,
     EvolutionNode,
     ExperienceEntry,
+    FactorFamily,
+    LibraryType,
     RunManifest,
+    Transferability,
     UsageSummary,
 )
 
@@ -154,3 +159,64 @@ def test_error_handling_and_path_traversal_guard(repo_root: Path, tmp_path: Path
             assert (await client.get("/api/experiments/broken/tree")).status_code == 422
 
     asyncio.run(run_broken())
+
+
+def test_rag_chunk_endpoint_verified_and_unavailable(repo_root: Path) -> None:
+    def _resolve_verified(chunk_id: str) -> ChapterContext:
+        center = ChunkMetadata(
+            chunk_id=chunk_id,
+            library_type=LibraryType.ALPHA_IDEA,
+            book="Finding Alphas",
+            chapter="Ch.7 Reversal",
+            page=84,
+            factor_family=FactorFamily.REVERSAL,
+            transferability=Transferability.DIRECT,
+            has_formula=True,
+            mechanism_summary="Short-term price pressure mean-reverts.",
+            text=r"Temporary price pressure reverses: $$\alpha_t = -\frac{C_t - VWAP_t}{O_t}$$",
+            citation="Finding Alphas, Ch.7, p. 84",
+        )
+        return ChapterContext(
+            chunk_id=chunk_id,
+            book=center.book,
+            chapter=center.chapter,
+            page=center.page,
+            center_chunk=center,
+            include_raw_formula=True,
+        )
+
+    verified_app = create_app(
+        runs_dir=_fixture_runs_dir(repo_root),
+        chunk_resolver=_resolve_verified,
+    )
+    default_app = create_app(runs_dir=_fixture_runs_dir(repo_root))
+
+    async def run() -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=verified_app),
+            base_url="http://testserver",
+        ) as client:
+            resp = await client.get("/api/rag/chunks/idea-1")
+            assert resp.status_code == 200
+            body = resp.json()
+            assert body["available"] is True
+            assert body["book"] == "Finding Alphas"
+            assert body["page"] == 84
+            assert body["has_formula"] is True
+            assert "VWAP_t" in body["raw_text"]
+
+            bad = await client.get("/api/rag/chunks/.invalid")
+            assert bad.status_code == 400
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=default_app),
+            base_url="http://testserver",
+        ) as client:
+            unavailable = await client.get("/api/rag/chunks/idea-1")
+            assert unavailable.status_code == 200
+            body = unavailable.json()
+            assert body["available"] is False
+            assert body["raw_text"] is None
+            assert body["unavailable_reason"]
+
+    asyncio.run(run())
