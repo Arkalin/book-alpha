@@ -6,6 +6,7 @@ import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated, Any
+from zipfile import BadZipFile
 
 from fastapi import Body, FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -13,6 +14,7 @@ from fastapi.responses import JSONResponse
 from sse_starlette.sse import EventSourceResponse
 
 from bookalpha import __version__
+from bookalpha.rag.retriever import HybridRetriever
 from bookalpha.rag.tools import get_chapter_context
 from bookalpha.schemas import (
     BacktestSummary,
@@ -70,7 +72,6 @@ def create_app(
     settings = BackendSettings.from_env(runs_dir=runs_dir)
     store = RunStore(settings.runs_dir)
     demo_manager = DemoTaskManager(store, settings, live_runner=live_runner)
-    resolve_chunk: ChunkResolver = chunk_resolver or _default_chunk_resolver
 
     app = FastAPI(title="BookAlpha Backend", version=__version__)
     app.add_middleware(
@@ -190,12 +191,26 @@ def create_app(
         return _json_response(coverage.model_dump(mode="json"))
 
     @app.get("/api/rag/chunks/{chunk_id}", response_model=RagChunkResponse)
-    def get_rag_chunk(chunk_id: str) -> JSONResponse:
+    def get_rag_chunk(chunk_id: str, exp_id: str | None = None) -> JSONResponse:
         if not _SAFE_CHUNK_ID.fullmatch(chunk_id):
             raise HTTPException(status_code=400, detail=f"Invalid chunk_id: {chunk_id!r}")
         try:
-            context = resolve_chunk(chunk_id)
-        except (NotImplementedError, FileNotFoundError, LookupError, ValueError) as exc:
+            snapshot = store.get_config_snapshot(exp_id) if exp_id is not None else None
+            if chunk_resolver is not None:
+                context = chunk_resolver(chunk_id)
+            elif snapshot is not None:
+                context = HybridRetriever(snapshot.rag, snapshot.llm).get_context(chunk_id)
+            else:
+                context = _default_chunk_resolver(chunk_id)
+        except InvalidIdentifierError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except ExperimentNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ArtifactCorruptError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except (
+            NotImplementedError, ImportError, OSError, BadZipFile, LookupError, ValueError
+        ) as exc:
             unavailable = RagChunkResponse(
                 chunk_id=chunk_id,
                 available=False,

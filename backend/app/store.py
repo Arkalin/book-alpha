@@ -9,8 +9,10 @@ from pathlib import Path
 from statistics import mean, median
 from typing import TypeVar
 
+import yaml
 from pydantic import BaseModel, ValidationError
 
+from bookalpha.config import ExperimentConfig, load_experiment_config
 from bookalpha.schemas import (
     BacktestSummary,
     ChapterCoverage,
@@ -116,6 +118,15 @@ class RunStore:
     def get_manifest(self, exp_id: str) -> RunManifest:
         exp_dir = self._resolve_experiment_dir(exp_id)
         return _read_json_model(exp_dir / "manifest.json", RunManifest)
+
+    def get_config_snapshot(self, exp_id: str) -> ExperimentConfig:
+        path = self._resolve_experiment_dir(exp_id) / "config_snapshot.yaml"
+        try:
+            return load_experiment_config(path)
+        except FileNotFoundError:
+            raise
+        except (ValueError, OSError, yaml.YAMLError) as exc:
+            raise ArtifactCorruptError(f"Failed to parse {path.name}: {exc}") from exc
 
     def get_nodes(self, exp_id: str) -> list[EvolutionNode]:
         exp_dir = self._resolve_experiment_dir(exp_id)

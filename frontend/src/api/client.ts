@@ -88,8 +88,9 @@ export function getRagCoverage(expId: string): Promise<ChapterCoverage> {
   return requestJson<ChapterCoverage>(`/api/rag/coverage/${encodeURIComponent(expId)}`);
 }
 
-export function getRagChunk(chunkId: string): Promise<RagChunkResponse> {
-  return requestJson<RagChunkResponse>(`/api/rag/chunks/${encodeURIComponent(chunkId)}`);
+export function getRagChunk(expId: string, chunkId: string): Promise<RagChunkResponse> {
+  const query = new URLSearchParams({ exp_id: expId });
+  return requestJson<RagChunkResponse>(`/api/rag/chunks/${encodeURIComponent(chunkId)}?${query}`);
 }
 
 export function getDemoTask(taskId: string): Promise<DemoRunResponse> {

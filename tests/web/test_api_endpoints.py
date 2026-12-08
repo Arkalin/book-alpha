@@ -13,6 +13,8 @@ pytest.importorskip("sse_starlette")
 
 from backend.app.main import create_app  # noqa: E402
 
+from bookalpha.config import load_experiment_config, save_config_snapshot  # noqa: E402
+from bookalpha.rag.retriever import HybridRetriever  # noqa: E402
 from bookalpha.schemas import (  # noqa: E402
     BacktestSummary,
     ChapterContext,
@@ -218,5 +220,64 @@ def test_rag_chunk_endpoint_verified_and_unavailable(repo_root: Path) -> None:
             assert body["available"] is False
             assert body["raw_text"] is None
             assert body["unavailable_reason"]
+
+    asyncio.run(run())
+
+
+def test_rag_chunk_uses_each_experiments_snapshot(
+    repo_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for exp_id in ("first", "second"):
+        run_dir = tmp_path / exp_id
+        run_dir.mkdir()
+        manifest = RunManifest(
+            exp_id=exp_id, ablation_name="full", is_mock=False,
+            status="completed", budget=1, evaluated=1,
+        )
+        (run_dir / "manifest.json").write_text(manifest.model_dump_json(), encoding="utf-8")
+        cfg = load_experiment_config(
+            repo_root / "configs" / "ablations" / "full.yaml",
+            {"rag.libraries.alpha_idea_index_dir": str(run_dir / "index")},
+        )
+        save_config_snapshot(cfg, run_dir / "config_snapshot.yaml")
+
+    def get_context(self: HybridRetriever, chunk_id: str) -> ChapterContext:
+        exp_id = Path(self.config.libraries.alpha_idea_index_dir).parent.name
+        center = ChunkMetadata(
+            chunk_id=chunk_id,
+            library_type=LibraryType.ALPHA_IDEA,
+            book=f"Book {exp_id}",
+            chapter="One",
+            page=1,
+            factor_family=FactorFamily.REVERSAL,
+            transferability=Transferability.DIRECT,
+            mechanism_summary="Test mechanism.",
+            text=f"Excerpt {exp_id}",
+        )
+        return ChapterContext(
+            chunk_id=chunk_id,
+            book=center.book,
+            chapter=center.chapter,
+            page=center.page,
+            center_chunk=center,
+        )
+
+    monkeypatch.setattr(HybridRetriever, "get_context", get_context)
+    app = create_app(runs_dir=tmp_path)
+
+    async def run() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            for exp_id in ("first", "second"):
+                res = await client.get("/api/rag/chunks/shared", params={"exp_id": exp_id})
+                assert res.status_code == 200
+                assert res.json()["raw_text"] == f"Excerpt {exp_id}"
+            assert (await client.get("/api/rag/chunks/shared?exp_id=missing")).status_code == 404
+            assert (await client.get("/api/rag/chunks/shared?exp_id=..")).status_code == 400
+
+            (tmp_path / "first" / "config_snapshot.yaml").unlink()
+            res = await client.get("/api/rag/chunks/shared?exp_id=first")
+            assert res.status_code == 200
+            assert not res.json()["available"]
 
     asyncio.run(run())

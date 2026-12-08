@@ -26,7 +26,7 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { getEvolutionNode, getEvolutionTree, getRagChunk } from "../api/client";
 import { CodeDiffViewer } from "../components/CodeDiffViewer";
@@ -297,11 +297,11 @@ export function EvolutionExplorerView({
   const { theme } = useTheme();
   const [tree, setTree] = useState<EvolutionTreeResponse | null>(null);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(initialNodeId ?? null);
-  const [nodeDetail, setNodeDetail] = useState<EvolutionNode | null>(null);
+  const [detail, setDetail] = useState<{ expId: string; node: EvolutionNode } | null>(null);
   const [drawerTab, setDrawerTab] = useState<DrawerTab>("hypothesis");
   const [expandedClaims, setExpandedClaims] = useState<Record<string, boolean>>({});
   const [chunkCache, setChunkCache] = useState<Record<string, RagChunkResponse>>({});
-  const [loadingChunks, setLoadingChunks] = useState<Record<string, boolean>>({});
+  const pendingChunks = useRef(new Set<string>());
   const [seedFilter, setSeedFilter] = useState<string>("all");
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [derivationFilter, setDerivationFilter] = useState<string>("all");
@@ -309,6 +309,9 @@ export function EvolutionExplorerView({
   const [compareIds, setCompareIds] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const nodeDetail = detail?.expId === expId && detail.node.node_id === selectedNodeId
+    ? detail.node
+    : null;
 
   useEffect(() => {
     if (initialNodeId) {
@@ -351,53 +354,40 @@ export function EvolutionExplorerView({
 
   useEffect(() => {
     if (!expId || !selectedNodeId) {
-      setNodeDetail(null);
+      setDetail(null);
       return;
     }
     let cancelled = false;
     getEvolutionNode(expId, selectedNodeId)
       .then((detail) => {
-        if (!cancelled) setNodeDetail(detail);
+        if (!cancelled) setDetail({ expId, node: detail });
       })
       .catch(() => {
         if (!cancelled) {
-          setNodeDetail(tree?.nodes.find((n) => n.node_id === selectedNodeId) ?? null);
+          setDetail(null);
         }
       });
     return () => {
       cancelled = true;
     };
-  }, [expId, selectedNodeId, tree]);
+  }, [expId, refreshToken, selectedNodeId]);
 
   useEffect(() => {
-    if (!nodeDetail || nodeDetail.source_claim.length === 0) return;
-    let cancelled = false;
-    const missingIds = Array.from(
-      new Set(
-        nodeDetail.source_claim
-          .map((c) => c.chunk_id)
-          .filter((id) => !chunkCache[id] && !loadingChunks[id]),
-      ),
-    );
-    if (missingIds.length === 0) return;
+    if (!nodeDetail) return;
+    for (const { chunk_id: chunkId } of nodeDetail.source_claim) {
+      const key = JSON.stringify([expId, chunkId]);
+      if (chunkCache[key] || pendingChunks.current.has(key)) continue;
+      pendingChunks.current.add(key);
 
-    setLoadingChunks((prev) => {
-      const next = { ...prev };
-      for (const id of missingIds) next[id] = true;
-      return next;
-    });
-
-    for (const chunkId of missingIds) {
-      getRagChunk(chunkId)
+      // Requests can finish after navigating to another node; their cache key owns the result.
+      void getRagChunk(expId, chunkId)
         .then((res) => {
-          if (cancelled) return;
-          setChunkCache((prev) => ({ ...prev, [chunkId]: res }));
+          setChunkCache((prev) => ({ ...prev, [key]: res }));
         })
         .catch((err: unknown) => {
-          if (cancelled) return;
           setChunkCache((prev) => ({
             ...prev,
-            [chunkId]: {
+            [key]: {
               chunk_id: chunkId,
               available: false,
               book: null,
@@ -415,19 +405,10 @@ export function EvolutionExplorerView({
           }));
         })
         .finally(() => {
-          if (cancelled) return;
-          setLoadingChunks((prev) => {
-            const next = { ...prev };
-            delete next[chunkId];
-            return next;
-          });
+          pendingChunks.current.delete(key);
         });
     }
-
-    return () => {
-      cancelled = true;
-    };
-  }, [nodeDetail, chunkCache, loadingChunks]);
+  }, [nodeDetail, chunkCache, expId]);
 
   const seeds = useMemo(() => {
     const set = new Set<string>();
@@ -821,10 +802,10 @@ export function EvolutionExplorerView({
                       </div>
                     ) : (
                       nodeDetail.source_claim.map((claim) => {
-                        const key = `${nodeDetail.node_id}:${claim.chunk_id}`;
+                        const key = JSON.stringify([expId, nodeDetail.node_id, claim.chunk_id]);
                         const expanded = expandedClaims[key] ?? true;
-                        const excerpt = chunkCache[claim.chunk_id];
-                        const isChunkLoading = Boolean(loadingChunks[claim.chunk_id]);
+                        const excerpt = chunkCache[JSON.stringify([expId, claim.chunk_id])];
+                        const isChunkLoading = !excerpt;
                         const verifiedBook = excerpt?.available ? excerpt.book ?? claim.book : claim.book;
                         const verifiedChapter = excerpt?.available
                           ? excerpt.chapter ?? claim.chapter
