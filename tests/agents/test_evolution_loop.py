@@ -55,6 +55,8 @@ from bookalpha.utils import llm
 from bookalpha.utils.diff import compute_code_diff
 from bookalpha.utils.usage import load_usage_summary
 
+pytest.importorskip("langgraph.graph")
+
 ROOT = Path(__file__).resolve().parents[2]
 ROLES = ("researcher", "critic", "coder", "diagnostician")
 EXP_ID = "experiment"

@@ -51,6 +51,8 @@ from bookalpha.testing import factors, market, rag
 from bookalpha.utils.diff import compute_code_diff
 from bookalpha.utils.llm import LLMInvocationError, RoleLLMClient, ToolSpec, UsageCallback
 
+pytest.importorskip("langgraph.graph")
+
 ROOT = Path(__file__).resolve().parents[2]
 SEED_ID = format_seed_id(1)
 INITIAL: SeedGraphState = {"seed_index": 1, "seed_id": SEED_ID, "exploration_mode": "single_source"}

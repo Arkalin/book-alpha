@@ -71,6 +71,7 @@ def _role_client(
     *,
     max_retries: int = 2,
 ) -> RoleLLMClient:
+    pytest.importorskip("tenacity")
     return RoleLLMClient(
         role="researcher",
         role_config=config.roles.researcher.model_copy(update={"max_retries": max_retries}),
@@ -139,7 +140,8 @@ def test_factory_lists_all_supported_roles(llm_config: LLMConfig) -> None:
 def test_factory_routes_roles_and_bypasses_sdk_for_injected_client(
     llm_config: LLMConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import openai
+    openai = pytest.importorskip("openai")
+    pytest.importorskip("tenacity")
 
     monkeypatch.delenv(llm_config.provider.api_key_env, raising=False)
     sdk_constructor = Mock(side_effect=AssertionError("An injected client is already available"))
@@ -175,7 +177,8 @@ def test_factory_routes_roles_and_bypasses_sdk_for_injected_client(
 def test_factory_configures_sdk_without_sdk_retries(
     llm_config: LLMConfig, monkeypatch: pytest.MonkeyPatch, base_url: str | None
 ) -> None:
-    import openai
+    openai = pytest.importorskip("openai")
+    pytest.importorskip("tenacity")
 
     sdk_constructor = Mock(return_value=FakeClient(_response("answer")))
     monkeypatch.setattr(openai, "OpenAI", sdk_constructor)
@@ -224,7 +227,8 @@ def test_transient_errors_retry_and_report_usage(llm_config: LLMConfig, error: E
 @pytest.mark.parametrize("sdk_error", ["APITimeoutError", "APIConnectionError"])
 def test_sdk_connection_errors_retry(llm_config: LLMConfig, sdk_error: str) -> None:
     import httpx
-    import openai
+
+    openai = pytest.importorskip("openai")
 
     error = getattr(openai, sdk_error)(request=httpx.Request("POST", "https://llm.example.test"))
     fake = FakeClient(error, _response("answer"))
