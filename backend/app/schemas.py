@@ -110,3 +110,37 @@ class DemoRunResponse(BaseModel):
     mode: Literal["live", "replay"]
     source_exp_id: str | None = None
     fallback_reason: str | None = None
+
+
+class ChunkExcerptItem(BaseModel):
+    """One verifiable source chunk returned from the RAG chapter context."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    chunk_id: str
+    book: str
+    chapter: str
+    page: int = Field(ge=1)
+    citation: str | None = None
+    mechanism_summary: str
+    text: str
+    has_formula: bool = False
+
+
+class RagChunkResponse(BaseModel):
+    """Verifiable book excerpt resolved by chunk_id, or explicit unavailable state."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    chunk_id: str
+    available: bool
+    book: str | None = None
+    chapter: str | None = None
+    page: int | None = None
+    citation: str | None = None
+    mechanism_summary: str | None = None
+    raw_text: str | None = None
+    has_formula: bool = False
+    previous_chunks: list[ChunkExcerptItem] = Field(default_factory=list)
+    next_chunks: list[ChunkExcerptItem] = Field(default_factory=list)
+    unavailable_reason: str | None = None

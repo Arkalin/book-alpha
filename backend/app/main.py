@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -11,8 +13,10 @@ from fastapi.responses import JSONResponse
 from sse_starlette.sse import EventSourceResponse
 
 from bookalpha import __version__
+from bookalpha.rag.tools import get_chapter_context
 from bookalpha.schemas import (
     BacktestSummary,
+    ChapterContext,
     ChapterCoverage,
     EventRecord,
     EvolutionNode,
@@ -29,10 +33,12 @@ from .demo import (
     LiveDemoRunner,
 )
 from .schemas import (
+    ChunkExcerptItem,
     DemoRunRequest,
     DemoRunResponse,
     EvolutionTreeResponse,
     ExperimentOverviewResponse,
+    RagChunkResponse,
 )
 from .store import (
     ArtifactCorruptError,
@@ -42,20 +48,29 @@ from .store import (
     RunStore,
 )
 
+ChunkResolver = Callable[[str], ChapterContext]
+_SAFE_CHUNK_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,199}$")
+
 
 def _json_response(payload: Any, *, status_code: int = 200) -> JSONResponse:
     return JSONResponse(status_code=status_code, content=payload)
+
+
+def _default_chunk_resolver(chunk_id: str) -> ChapterContext:
+    return get_chapter_context(chunk_id, window=1, include_raw_formula=True)
 
 
 def create_app(
     *,
     runs_dir: Path | None = None,
     live_runner: LiveDemoRunner | None = None,
+    chunk_resolver: ChunkResolver | None = None,
 ) -> FastAPI:
     """Create the BookAlpha FastAPI application."""
     settings = BackendSettings.from_env(runs_dir=runs_dir)
     store = RunStore(settings.runs_dir)
     demo_manager = DemoTaskManager(store, settings, live_runner=live_runner)
+    resolve_chunk: ChunkResolver = chunk_resolver or _default_chunk_resolver
 
     app = FastAPI(title="BookAlpha Backend", version=__version__)
     app.add_middleware(
@@ -174,6 +189,60 @@ def create_app(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return _json_response(coverage.model_dump(mode="json"))
 
+    @app.get("/api/rag/chunks/{chunk_id}", response_model=RagChunkResponse)
+    def get_rag_chunk(chunk_id: str) -> JSONResponse:
+        if not _SAFE_CHUNK_ID.fullmatch(chunk_id):
+            raise HTTPException(status_code=400, detail=f"Invalid chunk_id: {chunk_id!r}")
+        try:
+            context = resolve_chunk(chunk_id)
+        except (NotImplementedError, FileNotFoundError, LookupError, ValueError) as exc:
+            unavailable = RagChunkResponse(
+                chunk_id=chunk_id,
+                available=False,
+                unavailable_reason=str(exc) or "Source chunk index is unavailable.",
+            )
+            return _json_response(unavailable.model_dump(mode="json"))
+
+        center = context.center_chunk
+        payload = RagChunkResponse(
+            chunk_id=context.chunk_id,
+            available=True,
+            book=center.book,
+            chapter=center.chapter,
+            page=center.page,
+            citation=center.citation,
+            mechanism_summary=center.mechanism_summary,
+            raw_text=center.text,
+            has_formula=center.has_formula,
+            previous_chunks=[
+                ChunkExcerptItem(
+                    chunk_id=c.chunk_id,
+                    book=c.book,
+                    chapter=c.chapter,
+                    page=c.page,
+                    citation=c.citation,
+                    mechanism_summary=c.mechanism_summary,
+                    text=c.text,
+                    has_formula=c.has_formula,
+                )
+                for c in context.previous_chunks
+            ],
+            next_chunks=[
+                ChunkExcerptItem(
+                    chunk_id=c.chunk_id,
+                    book=c.book,
+                    chapter=c.chapter,
+                    page=c.page,
+                    citation=c.citation,
+                    mechanism_summary=c.mechanism_summary,
+                    text=c.text,
+                    has_formula=c.has_formula,
+                )
+                for c in context.next_chunks
+            ],
+        )
+        return _json_response(payload.model_dump(mode="json"))
+
     @app.post("/api/demo/run", response_model=DemoRunResponse)
     def run_demo(
         request: Annotated[DemoRunRequest | None, Body()] = None,
@@ -188,6 +257,14 @@ def create_app(
         except ArtifactCorruptError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return _json_response(response.model_dump(mode="json"))
+
+    @app.get("/api/demo/tasks/{task_id}", response_model=DemoRunResponse)
+    def get_demo_task(task_id: str) -> JSONResponse:
+        try:
+            task = demo_manager.get_task(task_id)
+        except DemoTaskNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return _json_response(task.to_response().model_dump(mode="json"))
 
     @app.get("/api/demo/stream/{task_id}")
     def stream_demo(

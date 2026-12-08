@@ -50,7 +50,7 @@ class BackendSettings:
         return cls(
             runs_dir=resolved_runs,
             cors_origins=origins,
-            demo_timeout_seconds=max(1.0, float(timeout_raw)),
+            demo_timeout_seconds=max(0.05, float(timeout_raw)),
             default_replay_interval_ms=max(0, int(interval_raw)),
             demo_config_path=Path(config_raw).expanduser().resolve(),
         )
