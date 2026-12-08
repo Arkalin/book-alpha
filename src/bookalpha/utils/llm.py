@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from bookalpha.config import LLMConfig, RoleConfig
 
 T = TypeVar("T", bound=BaseModel)
+DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 
 
 class LLMInvocationError(RuntimeError):
@@ -81,26 +82,43 @@ def _balanced_json_candidates(text: str) -> Iterator[str]:
                     break
 
 
-def extract_json_payload(raw_text: str) -> str:
-    """Return valid JSON from a plain, fenced, or prose-wrapped response."""
+def _json_payload_candidates(raw_text: str) -> Iterator[str]:
     stripped = raw_text.strip()
-    try:
-        json.loads(stripped)
-    except json.JSONDecodeError as exc:
-        parse_error = exc
-    else:
-        return stripped
-
     fenced = (match.group(1).strip() for match in _JSON_FENCE.finditer(stripped))
-    for payload in chain(fenced, _balanced_json_candidates(stripped)):
+    seen: set[str] = set()
+    parse_error: json.JSONDecodeError | None = None
+    for payload in chain((stripped,), fenced, _balanced_json_candidates(stripped)):
+        if payload in seen:
+            continue
         try:
             json.loads(payload)
         except json.JSONDecodeError as exc:
             parse_error = exc
         else:
-            return payload
+            seen.add(payload)
+            yield payload
 
-    raise StructuredOutputError(f"No valid JSON payload found. {parse_error}") from parse_error
+    if not seen and parse_error is not None:
+        raise StructuredOutputError(f"No valid JSON payload found. {parse_error}") from parse_error
+
+
+def extract_json_payload(raw_text: str) -> str:
+    """Return the first valid JSON payload from a plain, fenced, or prose-wrapped response."""
+    return next(_json_payload_candidates(raw_text))
+
+
+def _validate_json_payload(raw_text: str, response_model: type[T]) -> T:
+    first_error: ValidationError | None = None
+    for payload in _json_payload_candidates(raw_text):
+        try:
+            return response_model.model_validate_json(payload)
+        except ValidationError as exc:
+            if first_error is None:
+                first_error = exc
+
+    # The candidate iterator raises if it finds no valid JSON.
+    assert first_error is not None
+    raise first_error
 
 
 def _field(value: Any, name: str) -> Any:
@@ -191,6 +209,8 @@ class RoleLLMClient:
 
     @staticmethod
     def _is_transient_error(exc: BaseException) -> bool:
+        if not isinstance(exc, Exception):
+            return False
         if isinstance(exc, (TimeoutError, ConnectionError)):
             return True
         status = getattr(exc, "status_code", None)
@@ -247,7 +267,7 @@ class RoleLLMClient:
                         max_tokens=self.role_config.max_tokens,
                         **options,
                     )
-        except Exception as exc:
+        except BaseException as exc:
             self._report_usage(None, retries)
             if self._is_transient_error(exc):
                 raise LLMInvocationError(
@@ -268,6 +288,8 @@ class RoleLLMClient:
         messages: list[dict[str, Any]],
         tools: Sequence[ToolSpec],
         max_tool_rounds: int,
+        *,
+        allow_empty_final: bool = False,
     ) -> str:
         if not tools:
             return _message_text(self._request(messages))
@@ -305,7 +327,6 @@ class RoleLLMClient:
                     {
                         "role": "tool",
                         "tool_call_id": call["id"],
-                        "name": name,
                         "content": _run_tool(registered.get(name), name, function["arguments"]),
                     }
                 )
@@ -314,7 +335,7 @@ class RoleLLMClient:
             {"role": "user", "content": "Tool calls are exhausted. Output the final answer now."}
         )
         text = _message_text(self._request(messages))
-        if not text.strip():
+        if not allow_empty_final and not text.strip():
             raise LLMInvocationError(f"LLM returned no final answer for {self.role!r} after tools")
         return text
 
@@ -349,11 +370,11 @@ class RoleLLMClient:
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ]
-        text = self._complete_with_tools(messages, tools, max_tool_rounds)
+        text = self._complete_with_tools(messages, tools, max_tool_rounds, allow_empty_final=True)
         remaining_retries = max(0, max_schema_retries)
         while True:
             try:
-                return response_model.model_validate_json(extract_json_payload(text))
+                return _validate_json_payload(text, response_model)
             except (StructuredOutputError, ValidationError) as exc:
                 if remaining_retries == 0:
                     raise StructuredOutputError(
@@ -396,7 +417,8 @@ def create_llm_client(
         api_key = os.environ.get(key_env, "").strip()
         if not api_key:
             raise ValueError(f"Missing LLM API key in environment variable {key_env}")
-        base_url = os.environ.get(config.provider.base_url_env, "").strip() or None
+        base_url_env = config.provider.base_url_env
+        base_url = os.environ.get(base_url_env, "").strip() or DEFAULT_OPENAI_BASE_URL
 
     return RoleLLMClient(
         role=role,

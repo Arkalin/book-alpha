@@ -31,7 +31,7 @@ USER_PROMPT = "Summarize today's results."
 
 
 class FakeClient:
-    def __init__(self, *outcomes: SimpleNamespace | dict[str, Any] | Exception) -> None:
+    def __init__(self, *outcomes: SimpleNamespace | dict[str, Any] | BaseException) -> None:
         self.chat = SimpleNamespace(completions=self)
         self.calls: list[dict[str, Any]] = []
         self.outcomes = deque(outcomes)
@@ -39,7 +39,7 @@ class FakeClient:
     def create(self, **kwargs: Any) -> SimpleNamespace | dict[str, Any]:
         self.calls.append(deepcopy(kwargs))
         outcome = self.outcomes.popleft()
-        if isinstance(outcome, Exception):
+        if isinstance(outcome, BaseException):
             raise outcome
         return outcome
 
@@ -171,7 +171,7 @@ def test_factory_routes_roles_and_bypasses_sdk_for_injected_client(
     sdk_constructor.assert_not_called()
 
 
-@pytest.mark.parametrize("base_url", [" https://llm.example.test/v1 \t", "  ", None])
+@pytest.mark.parametrize("base_url", [" https://llm.example.test/v1 \t", "  ", "", None])
 def test_factory_configures_sdk_without_sdk_retries(
     llm_config: LLMConfig, monkeypatch: pytest.MonkeyPatch, base_url: str | None
 ) -> None:
@@ -180,6 +180,7 @@ def test_factory_configures_sdk_without_sdk_retries(
     sdk_constructor = Mock(return_value=FakeClient(_response("answer")))
     monkeypatch.setattr(openai, "OpenAI", sdk_constructor)
     monkeypatch.setenv(llm_config.provider.api_key_env, " offline-key \t")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://unrelated.example.test/v1")
     base_env = llm_config.provider.base_url_env
     if base_url is None:
         monkeypatch.delenv(base_env, raising=False)
@@ -190,7 +191,7 @@ def test_factory_configures_sdk_without_sdk_retries(
 
     sdk_constructor.assert_called_once_with(
         api_key="offline-key",
-        base_url=(base_url or "").strip() or None,
+        base_url=(base_url or "").strip() or "https://api.openai.com/v1",
         timeout=llm_config.roles.critic.timeout_seconds,
         max_retries=0,
     )
@@ -231,6 +232,25 @@ def test_sdk_connection_errors_retry(llm_config: LLMConfig, sdk_error: str) -> N
 
     assert client.complete_text(system_prompt=SYSTEM_PROMPT, user_prompt=USER_PROMPT) == "answer"
     assert len(fake.calls) == 2
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt(), SystemExit()])
+def test_interrupted_retry_reports_usage_and_propagates(
+    llm_config: LLMConfig, error: BaseException
+) -> None:
+    fake = FakeClient(TimeoutError(), error, _response("unused"))
+    client = _role_client(llm_config, fake)
+    callback = Mock()
+    client.set_usage_callback(callback)
+
+    with pytest.raises(type(error)) as exc_info:
+        client.complete_text(system_prompt=SYSTEM_PROMPT, user_prompt=USER_PROMPT)
+
+    assert exc_info.value is error
+    assert len(fake.calls) == 2
+    callback.assert_called_once_with(
+        role="researcher", model=client.model, input_tokens=0, output_tokens=0, retries=1
+    )
 
 
 @pytest.mark.parametrize(
@@ -359,7 +379,7 @@ def test_tool_loop_executes_multiple_calls_and_serializes_outputs(llm_config: LL
         "function": {"name": "lookup", "arguments": '{"kind":"model"}'},
     }
     replies = [message for message in messages if message["role"] == "tool"]
-    assert all(message["name"] == "lookup" for message in replies)
+    assert all(message.keys() == {"role", "tool_call_id", "content"} for message in replies)
     assert [message["tool_call_id"] for message in replies] == ["model", "list", "dict", "text"]
     assert "研究" in replies[0]["content"]
     assert [json.loads(message["content"]) for message in replies] == [
@@ -448,6 +468,36 @@ def test_tool_round_cap_rejects_empty_final_response(llm_config: LLMConfig) -> N
     assert "tools" not in fake.calls[-1]
 
 
+def test_structured_completion_corrects_empty_reply_at_tool_round_cap(
+    llm_config: LLMConfig,
+) -> None:
+    tool = ToolSpec("lookup", "Look up a session", {}, Mock(return_value={}))
+    fake = FakeClient(
+        _response(None, _tool_call("first", "lookup")),
+        _response(None, _tool_call("ignored", "lookup")),
+        _response('{"title":"Session","count":2}'),
+    )
+    client = _role_client(llm_config, fake)
+
+    assert client.complete_structured(
+        system_prompt=SYSTEM_PROMPT,
+        user_prompt=USER_PROMPT,
+        response_model=Summary,
+        tools=[tool],
+        max_tool_rounds=1,
+        max_schema_retries=1,
+    ) == Summary(title="Session", count=2)
+
+    assert len(fake.calls) == 3
+    final_request, correction_request = fake.calls[1:]
+    assert "tools" not in final_request
+    assert "tools" not in correction_request
+    messages = correction_request["messages"]
+    assert messages[:-2] == final_request["messages"]
+    assert messages[-2] == {"role": "assistant", "content": ""}
+    assert "Correct the previous response" in messages[-1]["content"]
+
+
 def test_unimplemented_tool_propagates_immediately(llm_config: LLMConfig) -> None:
     error = NotImplementedError("lookup service is not implemented")
     handler = Mock(side_effect=error)
@@ -530,6 +580,31 @@ def test_structured_completion_accepts_common_json_formats(
 
     assert client.complete_structured(
         system_prompt=SYSTEM_PROMPT, user_prompt=USER_PROMPT, response_model=Summary
+    ) == Summary(title="Session", count=2)
+    assert len(fake.calls) == 1
+
+
+@pytest.mark.parametrize(
+    "raw_text",
+    [
+        'Example:\n```json\n{"example":true}\n```\nAnswer:\n'
+        '```json\n{"title":"Session","count":2}\n```',
+        'Example:\n```json\n{"example":true}\n```\nAnswer: {"title":"Session","count":2}.',
+        'Example: {"example":true}. Answer: {"title":"Session","count":2}.',
+    ],
+)
+def test_structured_completion_validates_later_json_candidates(
+    llm_config: LLMConfig, raw_text: str
+) -> None:
+    fake = FakeClient(_response(raw_text))
+    client = _role_client(llm_config, fake)
+
+    assert extract_json_payload(raw_text) == '{"example":true}'
+    assert client.complete_structured(
+        system_prompt=SYSTEM_PROMPT,
+        user_prompt=USER_PROMPT,
+        response_model=Summary,
+        max_schema_retries=0,
     ) == Summary(title="Session", count=2)
     assert len(fake.calls) == 1
 
