@@ -1,18 +1,642 @@
-"""Interfaces for building and running the evolution graph."""
+"""Build the single-seed evolution graph and expose the experiment driver."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from itertools import chain
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal, cast
+
+from bookalpha.schemas import (
+    AgentDecision,
+    CriticDecision,
+    EvolutionNode,
+    ExperienceEntry,
+    FactorFamily,
+    GatePayload,
+    GateSummary,
+    HypothesisSpec,
+    NodePayload,
+    NodeStatus,
+    RevisionPlan,
+    SplitMode,
+)
+from bookalpha.utils.diff import compute_code_diff
+
+from .memory import (
+    aggregate_chapter_coverage,
+    append_evolution_node,
+    append_experience_entry,
+    record_chapter_coverage,
+    update_chapter_coverage,
+)
+from .roles import run_coder, run_critic, run_diagnostician, run_researcher
+from .services import EvolutionServices, default_evolution_services
+from .state import (
+    EventCallback,
+    RuntimeContext,
+    SeedGraphState,
+    format_node_id,
+    format_seed_id,
+    parse_seed_index,
+    schedule_exploration_mode_for_seed,
+)
 
 if TYPE_CHECKING:
-    from pathlib import Path
+    import pandas as pd
 
     from bookalpha.config import ExperimentConfig
+    from bookalpha.schemas import CriticReview, DiagnosisReport, SandboxReport
 
 
-def build_evolution_graph(config: ExperimentConfig) -> Any:
-    raise NotImplementedError(
-        "bookalpha.agents.graph.build_evolution_graph is not implemented yet (planned for M4)."
+def _load_runtime_context(
+    config: ExperimentConfig,
+    services: EvolutionServices,
+    *,
+    exp_id: str,
+    run_dir: Path,
+    on_event: EventCallback | None,
+) -> RuntimeContext:
+    base = config.base
+    mode = SplitMode.EVOLUTION
+    df = services.load_market_data(base, mode=mode)
+    alpha158 = services.load_alpha158(base, mode=mode)
+    valid_end = base.splits.valid.end_date if base.labels.enforce_valid_end_mask else None
+    return RuntimeContext(
+        exp_id=exp_id,
+        run_dir=run_dir,
+        config=config,
+        services=services,
+        df=df,
+        labels=services.compute_forward_returns(
+            df,
+            horizons=base.labels.diagnostic_horizons,
+            valid_end_date=valid_end,
+        ),
+        alpha158_factors={column: alpha158[column] for column in alpha158},
+        evaluator=services.evaluator_factory(config, mode=mode),
+        on_event=on_event,
+    )
+
+
+def _seed_index(state: SeedGraphState) -> int:
+    return state.get("seed_index", parse_seed_index(state.get("seed_id", "")) or 1)
+
+
+def _proposal(state: SeedGraphState) -> HypothesisSpec | RevisionPlan:
+    proposal = (
+        state.get("hypothesis") if state.get("iteration", 0) == 0 else state.get("revision_plan")
+    )
+    assert proposal is not None
+    return proposal
+
+
+def _citations(citations: list[str], proposal: HypothesisSpec | RevisionPlan) -> list[str]:
+    return list(dict.fromkeys(citations or [claim.chunk_id for claim in proposal.source_claim]))
+
+
+def _fitness(node: EvolutionNode) -> float:
+    if node.fitness_score is not None:
+        return node.fitness_score
+    assert node.diagnosis is not None
+    return node.diagnosis.fitness.total_score
+
+
+@dataclass
+class _SeedRun:
+    state: SeedGraphState
+    ctx: RuntimeContext
+    persist: bool
+    on_event: EventCallback | None
+
+    @property
+    def seed_id(self) -> str:
+        return self.state.get("seed_id", format_seed_id(_seed_index(self.state)))
+
+    def emit(self, stage: str, role: str, node_id: str, payload: NodeStatus | GatePayload) -> str:
+        event = self.ctx.emit_event(
+            stage=stage,
+            role=role,
+            seed_id=self.seed_id,
+            node_id=node_id,
+            payload=(
+                NodePayload(status=payload, evaluated=self.ctx.evaluated)
+                if isinstance(payload, NodeStatus)
+                else payload
+            ),
+            persist=self.persist,
+        )
+        if self.on_event is not None and self.on_event != self.ctx.on_event:
+            self.on_event(event)
+        return event.event_id
+
+    def history(self) -> list[EvolutionNode]:
+        seed_id = self.seed_id
+        return list(
+            {
+                node.node_id: node
+                for node in chain(self.ctx.nodes, self.state.get("seed_nodes", []))
+                if node.seed_id == seed_id
+            }.values()
+        )
+
+    def find_node(self, node_id: str | None) -> EvolutionNode | None:
+        if node_id is None:
+            return None
+        nodes = chain(reversed(self.state.get("seed_nodes", [])), reversed(self.ctx.nodes))
+        return next((node for node in nodes if node.node_id == node_id), None)
+
+    def parent_code(self) -> str | None:
+        if self.state.get("iteration", 0) == 0:
+            return None
+        base = self.find_node(self.state.get("base_node_id"))
+        if base is not None and base.code is not None:
+            return base.code
+        return self.state.get("best_code")
+
+    def make_node(
+        self,
+        *,
+        status: NodeStatus,
+        action: AgentDecision | None = None,
+        critic_review: CriticReview | None = None,
+        sandbox_report: SandboxReport | None = None,
+        diagnosis: DiagnosisReport | None = None,
+    ) -> EvolutionNode:
+        state = self.state
+        proposal = _proposal(state)
+        node_id = state.get("active_node_id")
+        extension = proposal.creative_extension
+        review = critic_review or state.get("critic_review")
+        assert node_id is not None and extension is not None and review is not None
+        return EvolutionNode(
+            node_id=node_id,
+            seed_id=self.seed_id,
+            parent_id=state.get("parent_id"),
+            base_node_id=state.get("base_node_id"),
+            iteration=state.get("iteration", 0),
+            action=action,
+            reverted_from=state.get("reverted_from"),
+            derivation_type=proposal.derivation_type,
+            source_claim=list(proposal.source_claim),
+            creative_extension=extension,
+            critic_review=review,
+            reject_reason_category=review.reject_reason_category,
+            rag_citations=list(state.get("rag_citations", [])),
+            code=state.get("code") if sandbox_report is not None else None,
+            code_diff=state.get("code_diff") if sandbox_report is not None else None,
+            sandbox_report=sandbox_report,
+            diagnosis=diagnosis,
+            novelty_metrics=diagnosis.novelty if diagnosis is not None else None,
+            fitness_score=diagnosis.fitness.total_score if diagnosis is not None else None,
+            status=status,
+            created_at=datetime.now(UTC),
+        )
+
+    def persist_node(
+        self, node: EvolutionNode, *, accepted_signal: pd.Series | None = None
+    ) -> SeedGraphState:
+        history = self.history()
+        if self.persist:
+            append_evolution_node(self.ctx.run_dir, node)
+        self.ctx.nodes.append(node)
+        if accepted_signal is not None:
+            self.ctx.pool_factors[node.node_id] = accepted_signal
+
+        # Share the same chapter keys and deduplication as resume's coverage aggregation.
+        coverage = self.ctx.coverage
+        assert coverage is not None
+        chapters = aggregate_chapter_coverage(
+            self.ctx.exp_id, [node], chunk_library_map=self.ctx.chunk_library_map
+        )
+        for chapter in chapters.entries:
+            record_chapter_coverage(
+                coverage,
+                library_type=chapter.library_type,
+                book=chapter.book,
+                chapter=chapter.chapter,
+                accepted=node.status == NodeStatus.ACCEPTED,
+            )
+        if self.persist:
+            update_chapter_coverage(self.ctx.run_dir, coverage)
+        return {"seed_nodes": [*history, node], "last_persisted_node_id": node.node_id}
+
+    def record_experience(self, node: EvolutionNode, *, lesson: str | None = None) -> None:
+        diagnosis = node.diagnosis
+        assert diagnosis is not None
+        base = self.find_node(node.base_node_id)
+        base_diagnosis = base.diagnosis if base is not None else None
+        hypothesis = self.state.get("hypothesis")
+        family = self.state.get("factor_family") or (
+            hypothesis.factor_family if hypothesis is not None else FactorFamily.STRUCTURE
+        )
+        entry = ExperienceEntry(
+            entry_id=f"lesson-{node.node_id}",
+            exp_id=self.ctx.exp_id,
+            node_id=node.node_id,
+            factor_family=family,
+            decay_symptoms=list((base_diagnosis or diagnosis).decay_symptoms),
+            revision_type=node.derivation_type.value,
+            derivation_type=node.derivation_type,
+            delta_fitness=_fitness(node) - (_fitness(base) if base is not None else 0.0),
+            outcome=node.status,
+            lesson=lesson or diagnosis.summary or " ".join(diagnosis.gate.reasons),
+            created_at=datetime.now(UTC),
+        )
+        if self.persist:
+            append_experience_entry(self.ctx.run_dir, entry)
+        self.ctx.experiences.append(entry)
+
+    def finalize_evaluation(
+        self,
+        node: EvolutionNode,
+        *,
+        role: str,
+        lesson: str | None = None,
+        accepted_signal: pd.Series | None = None,
+    ) -> SeedGraphState:
+        update = self.persist_node(node, accepted_signal=accepted_signal)
+        if node.action != AgentDecision.REFINE or node.iteration > 0:
+            self.record_experience(node, lesson=lesson)
+        update["last_event_id"] = self.emit("decision", role, node.node_id, node.status)
+        return update
+
+
+def build_evolution_graph(
+    config: ExperimentConfig,
+    *,
+    services: EvolutionServices | None = None,
+    on_event: EventCallback | None = None,
+    context: RuntimeContext | None = None,
+) -> Any:
+    """Compile one seed's lifecycle, with runtime handles outside its serializable state.
+
+    A runtime context can be shared by sequential invocations in the same experiment.
+    """
+    from langchain_core.runnables import RunnableConfig
+    from langgraph.graph import END, START, StateGraph
+
+    experiment = config
+    evolution = config.evolution
+    end = cast(Literal["__end__"], END)
+    standalone_contexts: dict[tuple[str, Path], RuntimeContext] = {}
+    sandbox_signals: dict[tuple[int, str], pd.Series] = {}
+    pending_nodes: dict[tuple[int, str], EvolutionNode] = {}
+
+    def bind(state: SeedGraphState, config: RunnableConfig) -> _SeedRun:
+        options = config.get("configurable", {})
+        ctx: RuntimeContext | None = options.get("runtime_context") or context
+        persist = bool(options.get("persist_artifacts", ctx is not None))
+        if ctx is None:
+            exp_id = options.get("exp_id", "live-demo")
+            run_dir = Path(options.get("run_dir", Path(experiment.base.paths.runs_dir) / exp_id))
+            key = (exp_id, run_dir)
+            if key not in standalone_contexts:
+                standalone_contexts[key] = _load_runtime_context(
+                    experiment,
+                    services or default_evolution_services(),
+                    exp_id=exp_id,
+                    run_dir=run_dir,
+                    on_event=on_event,
+                )
+            ctx = standalone_contexts[key]
+        return _SeedRun(state, ctx, persist, on_event)
+
+    def route_entry(state: SeedGraphState) -> Literal["researcher", "diagnostician"]:
+        return "diagnostician" if state.get("resume_mid_seed") else "researcher"
+
+    def researcher(state: SeedGraphState, config: RunnableConfig) -> SeedGraphState:
+        run = bind(state, config)
+        ctx = run.ctx
+        seed_index = _seed_index(state)
+        mode = state.get("exploration_mode")
+        if mode is None:
+            mode = schedule_exploration_mode_for_seed(
+                seed_index,
+                evolution.exploration_quotas,
+                random_seed=experiment.base.random_seed,
+                use_idea_rag=evolution.use_idea_rag,
+            )
+        node_id = format_node_id(
+            seed_index=seed_index, iteration=0, critic_attempt=state.get("critic_attempt", 0)
+        )
+        citations: list[str] = []
+        hypothesis = run_researcher(
+            client=ctx.get_llm_client("researcher"),
+            config=evolution,
+            services=ctx.services,
+            exploration_mode=mode,
+            coverage=ctx.coverage,
+            experiences=ctx.experiences,
+            pool_factor_ids=list(ctx.pool_factors),
+            prior_critic_feedback=state.get("critic_feedback_history", []),
+            chunk_library_map=ctx.chunk_library_map,
+            rag_citations=citations,
+        )
+        return {
+            "seed_index": seed_index,
+            "seed_id": run.seed_id,
+            "exploration_mode": mode,
+            "iteration": 0,
+            "hypothesis": hypothesis,
+            "revision_plan": None,
+            "factor_family": hypothesis.factor_family,
+            "seed_evaluated_delta": state.get("seed_evaluated_delta", 0),
+            "candidate_signal_accepted": False,
+            "active_node_id": node_id,
+            "rag_citations": _citations(citations, hypothesis),
+            "critic_review": None,
+            "last_event_id": run.emit("hypothesis", "researcher", node_id, NodeStatus.PENDING),
+        }
+
+    def critic(state: SeedGraphState, config: RunnableConfig) -> SeedGraphState:
+        run = bind(state, config)
+        ctx = run.ctx
+        node_id = state.get("active_node_id")
+        assert node_id is not None
+        review = run_critic(
+            client=ctx.get_llm_client("critic"),
+            config=evolution,
+            services=ctx.services,
+            proposal=_proposal(state),
+            parent_code=run.parent_code(),
+            chunk_library_map=ctx.chunk_library_map,
+        )
+        if review.decision == CriticDecision.APPROVE:
+            return {
+                "critic_review": review,
+                "coder_attempt": 0,
+                "sandbox_feedback_history": [],
+                "last_event_id": run.emit("critic_review", "critic", node_id, NodeStatus.APPROVED),
+            }
+
+        attempt = state.get("critic_attempt", 0)
+        can_retry = attempt < evolution.max_critic_retries
+        status = NodeStatus.REJECTED if can_retry else NodeStatus.ABANDONED
+        node = run.make_node(
+            status=status,
+            action=None if can_retry else AgentDecision.ABANDON,
+            critic_review=review,
+        )
+        update = run.persist_node(node)
+        run.emit("critic_review", "critic", node_id, NodeStatus.REJECTED)
+        update["critic_review"] = review
+        update["critic_feedback_history"] = [*state.get("critic_feedback_history", []), review]
+        update["last_event_id"] = run.emit("decision", "critic", node_id, status)
+        if can_retry:
+            update["critic_attempt"] = attempt + 1
+        else:
+            update["terminal_status"] = status
+        return update
+
+    def route_critic(
+        state: SeedGraphState,
+    ) -> Literal["coder", "researcher", "diagnostician", "__end__"]:
+        if state.get("terminal_status") is not None:
+            return end
+        review = state.get("critic_review")
+        assert review is not None
+        if review.decision == CriticDecision.APPROVE:
+            return "coder"
+        return "researcher" if state.get("iteration", 0) == 0 else "diagnostician"
+
+    def coder(state: SeedGraphState, config: RunnableConfig) -> SeedGraphState:
+        run = bind(state, config)
+        node_id = format_node_id(
+            seed_index=_seed_index(state),
+            iteration=state.get("iteration", 0),
+            critic_attempt=state.get("critic_attempt", 0),
+            coder_attempt=state.get("coder_attempt", 0),
+        )
+        parent_code = run.parent_code()
+        code = run_coder(
+            client=run.ctx.get_llm_client("coder"),
+            proposal=_proposal(state),
+            parent_code=parent_code,
+            sandbox_feedback=state.get("sandbox_feedback_history", []),
+        )
+        code_diff = None
+        if parent_code is not None:
+            code_diff = compute_code_diff(
+                parent_code,
+                code,
+                fromfile=f"{state.get('base_node_id')}.py",
+                tofile=f"{node_id}.py",
+            )
+        return {
+            "active_node_id": node_id,
+            "code": code,
+            "code_diff": code_diff,
+            "last_event_id": run.emit("coding", "coder", node_id, NodeStatus.APPROVED),
+        }
+
+    def sandbox(state: SeedGraphState, config: RunnableConfig) -> SeedGraphState:
+        run = bind(state, config)
+        ctx = run.ctx
+        node_id, code = state.get("active_node_id"), state.get("code")
+        assert node_id is not None and code is not None
+        signal, report = ctx.services.execute_factor_in_sandbox(
+            code, ctx.df, config=evolution, parent_code=run.parent_code()
+        )
+        if report.passed and signal is not None:
+            event_id = run.emit("sandbox", "coder", node_id, NodeStatus.APPROVED)
+            sandbox_signals[id(ctx), node_id] = signal
+            return {"sandbox_report": report, "last_event_id": event_id}
+
+        status = NodeStatus.SANDBOX_FAILED
+        update = run.persist_node(run.make_node(status=status, sandbox_report=report))
+        run.emit("sandbox", "coder", node_id, status)
+        update["sandbox_report"] = report
+        update["sandbox_feedback_history"] = [*state.get("sandbox_feedback_history", []), report]
+        update["last_event_id"] = run.emit("decision", "coder", node_id, status)
+        attempt = state.get("coder_attempt", 0)
+        if attempt < evolution.max_coder_retries:
+            update["coder_attempt"] = attempt + 1
+        else:
+            update["terminal_status"] = status
+        return update
+
+    def route_sandbox(state: SeedGraphState) -> Literal["coder", "evaluate", "__end__"]:
+        if state.get("terminal_status") is not None:
+            return end
+        if state["active_node_id"] == state.get("last_persisted_node_id"):
+            return "coder"
+        return "evaluate"
+
+    def evaluate(state: SeedGraphState, config: RunnableConfig) -> SeedGraphState:
+        run = bind(state, config)
+        ctx = run.ctx
+        node_id, sandbox_report = state.get("active_node_id"), state.get("sandbox_report")
+        assert node_id is not None and sandbox_report is not None
+        signal = sandbox_signals.pop((id(ctx), node_id))
+        report: DiagnosisReport = ctx.evaluator.evaluate(
+            signal,
+            ctx.df,
+            ctx.labels,
+            factor_id=node_id,
+            pool_factors=ctx.pool_factors,
+            alpha158_factors=ctx.alpha158_factors,
+            sandbox_report=sandbox_report,
+        )
+        ctx.evaluated += 1
+        iteration = state.get("iteration", 0)
+        fitness = report.fitness.total_score
+        if report.gate.passed:
+            action, status = AgentDecision.ACCEPT, NodeStatus.ACCEPTED
+        elif iteration >= evolution.max_iter_per_seed - 1 or ctx.evaluated >= evolution.budget:
+            action, status = AgentDecision.ABANDON, NodeStatus.ABANDONED
+        else:
+            best_fitness = state.get("best_fitness")
+            degraded = iteration > 0 and best_fitness is not None and fitness < best_fitness
+            action = AgentDecision.REFINE
+            status = NodeStatus.REVERTED if degraded else NodeStatus.REFINED
+        node = run.make_node(
+            action=action, status=status, sandbox_report=sandbox_report, diagnosis=report
+        )
+
+        gate = GateSummary(passed=report.gate.passed, reasons=list(report.gate.reasons))
+        update: SeedGraphState = {
+            "diagnosis": report,
+            "current_node_id": node_id,
+            "seed_evaluated_delta": state.get("seed_evaluated_delta", 0) + 1,
+            "candidate_signal_accepted": gate.passed,
+            "last_event_id": run.emit("diagnosing", "diagnostics", node_id, GatePayload(gate=gate)),
+        }
+        if status in (NodeStatus.ACCEPTED, NodeStatus.REFINED):
+            update["best_node_id"] = node_id
+            update["best_fitness"] = fitness
+            update["best_code"] = node.code
+        if action == AgentDecision.REFINE:
+            pending_nodes[id(ctx), node_id] = node
+        else:
+            accepted_signal = (signal * report.signal_sign).rename(node_id) if gate.passed else None
+            update.update(
+                run.finalize_evaluation(node, role="diagnostics", accepted_signal=accepted_signal)
+            )
+            update["terminal_status"] = status
+        return update
+
+    def diagnostician(state: SeedGraphState, config: RunnableConfig) -> SeedGraphState:
+        run = bind(state, config)
+        ctx = run.ctx
+        current_id = state.get("current_node_id")
+        resuming = state.get("resume_mid_seed", False)
+        pending = None
+        if current_id is not None and not resuming:
+            pending = pending_nodes.pop((id(ctx), current_id), None)
+        history = run.history()
+        current = pending or run.find_node(current_id)
+        if current is None or current.diagnosis is None:
+            current = next((node for node in reversed(history) if node.diagnosis is not None), None)
+            if current is None:
+                raise ValueError(f"Cannot refine {run.seed_id} without an evaluated node")
+        best_id = state.get("best_node_id")
+        best = current if best_id == current.node_id else run.find_node(best_id)
+        if best is None:
+            best = max(
+                (node for node in [*history, current] if node.diagnosis is not None),
+                key=lambda node: (_fitness(node), node.iteration),
+            )
+        reverted = current.node_id != best.node_id or current.status == NodeStatus.REVERTED
+        next_iteration = (
+            current.iteration + 1 if pending is not None or resuming else state["iteration"]
+        )
+        # A resume can also carry attempts already spent on the next iteration.
+        retrying = pending is None and state.get("iteration") == next_iteration
+        critic_attempt = state.get("critic_attempt", 0) if retrying else 0
+        feedback = state.get("critic_feedback_history", []) if retrying else []
+        citations: list[str] = []
+        try:
+            plan = run_diagnostician(
+                client=ctx.get_llm_client("diagnostician"),
+                config=evolution,
+                services=ctx.services,
+                current_node=current,
+                best_node=best,
+                factor_family=state.get("factor_family"),
+                seed_history=history,
+                experiences=ctx.experiences,
+                prior_critic_feedback=feedback,
+                reverted=reverted,
+                chunk_library_map=ctx.chunk_library_map,
+                rag_citations=citations,
+            )
+        except BaseException:
+            if pending is not None:
+                # The outer driver's checkpoint can use ctx.nodes[-1] even without graph output.
+                run.finalize_evaluation(pending, role="diagnostician")
+            raise
+
+        update: SeedGraphState = {
+            "resume_mid_seed": False,
+            "seed_evaluated_delta": state.get("seed_evaluated_delta", 0),
+            "candidate_signal_accepted": False,
+        }
+        if pending is not None:
+            if plan.decision == AgentDecision.ABANDON:
+                pending.action, pending.status = AgentDecision.ABANDON, NodeStatus.ABANDONED
+            update.update(
+                run.finalize_evaluation(
+                    pending, role="diagnostician", lesson=plan.attribution_summary
+                )
+            )
+        if plan.decision == AgentDecision.ABANDON:
+            update["terminal_status"] = NodeStatus.ABANDONED
+            return update
+
+        node_id = format_node_id(
+            seed_index=_seed_index(state), iteration=next_iteration, critic_attempt=critic_attempt
+        )
+        next_state: SeedGraphState = {
+            "seed_id": run.seed_id,
+            "iteration": next_iteration,
+            "critic_attempt": critic_attempt,
+            "coder_attempt": 0,
+            "critic_feedback_history": feedback,
+            "parent_id": best.node_id,
+            "base_node_id": best.node_id,
+            "reverted_from": current.node_id if reverted else None,
+            "current_node_id": current.node_id,
+            "best_node_id": best.node_id,
+            "best_fitness": _fitness(best),
+            "best_code": best.code,
+            "active_node_id": node_id,
+            "revision_plan": plan,
+            "critic_review": None,
+            "rag_citations": _citations(citations, plan),
+            "last_event_id": run.emit(
+                "revision_plan",
+                "diagnostician",
+                node_id,
+                NodeStatus.REVERTED if reverted else NodeStatus.REFINED,
+            ),
+        }
+        return {**update, **next_state}
+
+    def route_evaluate(state: SeedGraphState) -> Literal["diagnostician", "__end__"]:
+        return end if state.get("terminal_status") is not None else "diagnostician"
+
+    def route_diagnostician(state: SeedGraphState) -> Literal["critic", "__end__"]:
+        return end if state.get("terminal_status") is not None else "critic"
+
+    graph = StateGraph(SeedGraphState)
+    graph.add_node("researcher", researcher)
+    graph.add_node("critic", critic)
+    graph.add_node("coder", coder)
+    graph.add_node("sandbox", sandbox)
+    graph.add_node("evaluate", evaluate)
+    graph.add_node("diagnostician", diagnostician)
+    graph.add_conditional_edges(START, route_entry)
+    graph.add_edge("researcher", "critic")
+    graph.add_conditional_edges("critic", route_critic)
+    graph.add_edge("coder", "sandbox")
+    graph.add_conditional_edges("sandbox", route_sandbox)
+    graph.add_conditional_edges("evaluate", route_evaluate)
+    graph.add_conditional_edges("diagnostician", route_diagnostician)
+    steps_per_iteration = 6 + 2 * (evolution.max_critic_retries + evolution.max_coder_retries)
+    return graph.compile().with_config(
+        recursion_limit=max(25, 1 + evolution.max_iter_per_seed * steps_per_iteration)
     )
 
 
