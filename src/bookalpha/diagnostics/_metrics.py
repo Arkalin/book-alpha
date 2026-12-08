@@ -80,10 +80,13 @@ def _slope(values: pd.Series, window: int) -> float | None:
 
 
 def market_states(frame: pd.DataFrame) -> pd.DataFrame:
-    """Causal capitalization-weighted panel proxy, not a CSI300 benchmark feed."""
-    returns = frame.close / frame.close.groupby(level="instrument").shift(1) - 1
-    weights = frame.market_cap.where(frame.market_cap > 0)
-    market = ops.cs_weighted_mean(returns, weights).groupby(level="datetime").first()
+    """Use official CSI300 closes when supplied; retain a labeled offline panel fallback."""
+    if "csi300_close" in frame and frame.csi300_close.notna().any():
+        market = frame.csi300_close.groupby(level="datetime").first().pct_change(fill_method=None)
+    else:
+        returns = frame.close / frame.close.groupby(level="instrument").shift(1) - 1
+        weights = frame.market_cap.where(frame.market_cap > 0)
+        market = ops.cs_weighted_mean(returns, weights).groupby(level="datetime").first()
     trend = (1 + market).rolling(20, min_periods=20).apply(np.prod, raw=True) - 1
     vol = market.rolling(20, min_periods=20).std()
     vol_cutoff = vol.shift(1).rolling(60, min_periods=60).median()
@@ -91,7 +94,8 @@ def market_states(frame: pd.DataFrame) -> pd.DataFrame:
     amount_cutoff = amount.shift(1).rolling(20, min_periods=20).mean()
     result = pd.DataFrame(index=market.index)
     result["trend"] = pd.Series(
-        np.select([trend > 0, trend < 0], ["bull", "bear"], default="sideways"), index=market.index
+        np.select([trend > vol, trend < -vol], ["bull", "bear"], default="sideways"),
+        index=market.index,
     ).where(trend.notna())
     result["volatility"] = pd.Series(
         np.where(vol > vol_cutoff, "high", "low"), index=market.index

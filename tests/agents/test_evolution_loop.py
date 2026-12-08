@@ -246,6 +246,7 @@ def offline(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> OfflineRun:
         evaluator_factory=Mock(side_effect=ScriptedEvaluator),
     )
     monkeypatch.setattr(loader, "load_market_data", run.market_loader)
+    monkeypatch.setattr(loader, "load_diagnostic_context", lambda _, df: df.iloc[:, :0])
     monkeypatch.setattr(loader, "load_alpha158", run.alpha_loader)
     monkeypatch.setattr(loader, "load_forward_returns", run.labeler)
     monkeypatch.setattr(runner, "execute_factor_in_sandbox", run.sandbox)

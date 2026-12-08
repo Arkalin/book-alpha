@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 from bookalpha.schemas import SplitMode
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     import pandas as pd
 
@@ -119,6 +119,12 @@ def _default_load_forward_returns(
     return loader.load_forward_returns(config, mode=mode, horizons=horizons, market=market)
 
 
+def _default_diagnostic_context(config: BaseConfig, market: pd.DataFrame) -> pd.DataFrame:
+    from bookalpha.data import loader
+
+    return loader.load_diagnostic_context(config, market)
+
+
 def _default_search_alpha_ideas(
     query: str,
     factor_family: str | None = None,
@@ -199,13 +205,14 @@ class EvolutionServices:
     evaluator_factory: _EvaluatorFactory = _default_evaluator_factory
     llm_client_factory: _LLMClientFactory = _default_llm_client_factory
     retrieval: RetrievalConfig | None = None
+    load_diagnostic_context: Callable[[BaseConfig, pd.DataFrame], pd.DataFrame] | None = None
 
 
 def default_evolution_services(config: ExperimentConfig | None = None) -> EvolutionServices:
     if config is None or not (
         config.evolution.use_idea_rag or config.evolution.use_remediation_rag
     ):
-        return EvolutionServices()
+        return EvolutionServices(load_diagnostic_context=_default_diagnostic_context)
 
     from bookalpha.rag.retriever import HybridRetriever
 
@@ -215,4 +222,5 @@ def default_evolution_services(config: ExperimentConfig | None = None) -> Evolut
         search_remediation=tools.search_remediation,
         get_chapter_context=tools.get_chapter_context,
         retrieval=config.rag.retrieval,
+        load_diagnostic_context=_default_diagnostic_context,
     )

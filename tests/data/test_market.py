@@ -18,7 +18,7 @@ from bookalpha.data import (
     load_market_data,
     prepare_qlib_dataset,
 )
-from bookalpha.data.loader import frozen_test_access, qlib_provider
+from bookalpha.data.loader import frozen_test_access, load_diagnostic_context, qlib_provider
 from bookalpha.data.prepare import build_providers
 from bookalpha.schemas import AVAILABLE_FIELDS, SplitMode
 
@@ -101,6 +101,14 @@ def test_real_alpha_and_market_are_aligned(tmp_path):
     cfg = make_sample(load_experiment_config("configs/ablations/full.yaml"), tmp_path).base
     prepare_qlib_dataset(cfg)
     frame = load_market_data(cfg)
+    private = load_diagnostic_context(cfg, frame)
+    assert private.index.equals(frame.index)
+    assert not set(private) & set(AVAILABLE_FIELDS)
+    days = frame.index.unique("datetime")
+    assert private.loc[(days[0], "SH600000"), "next_open_limit_up"]
+    assert private.loc[(days[2], "SH600000"), "next_open_suspended"]
+    assert private.csi300_close.groupby(level="datetime").first().tolist() == list(range(900, 960))
+    assert private.loc[[days[29], days[-1]]].filter(like="next_open").isna().all().all()
     features = load_alpha158(cfg)
     assert features.index.equals(frame.index)
     assert len(features.columns) == len(set(features.columns)) == 158

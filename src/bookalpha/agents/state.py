@@ -144,6 +144,7 @@ class RuntimeContext:
     labels: Mapping[int, pd.Series]
     alpha158_factors: Mapping[str, pd.Series]
     evaluator: Any
+    diagnostic_frame: pd.DataFrame | None = None
     demo_topic: str | None = None
     pool_factors: dict[str, pd.Series] = field(default_factory=dict)
     nodes: list[EvolutionNode] = field(default_factory=list)

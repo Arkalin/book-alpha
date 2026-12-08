@@ -19,7 +19,7 @@ import pandas as pd
 from bookalpha.config import BaseConfig
 from bookalpha.schemas import AVAILABLE_FIELDS, SplitMode
 
-from .prepare import build_providers
+from .prepare import BENCHMARKS, build_providers
 
 _test_access = ContextVar("bookalpha_frozen_test", default=False)
 _provider_lock = RLock()  # Qlib maintains a process-global provider and expression cache.
@@ -203,6 +203,54 @@ def load_market_data(
     mode: SplitMode = SplitMode.EVOLUTION,
 ) -> pd.DataFrame:
     return _read_features(config, universe, mode, alpha=False)
+
+
+def load_diagnostic_context(config: BaseConfig, market: pd.DataFrame) -> pd.DataFrame:
+    """Read evaluator-only fields. Never expose next-open conditions to factor code."""
+    dates = _dates(market)
+    symbols = market.index.get_level_values("instrument")
+    names = ["next_open_limit_up", "next_open_limit_down", "next_open_suspended"]
+    periods = (config.splits.train, config.splits.valid)
+    masks = [(dates >= str(p.start_date)) & (dates <= str(p.end_date)) for p in periods]
+    if not np.logical_or.reduce(masks).all():
+        raise ValueError("Diagnostic context accepts only Train and Valid dates")
+    result = pd.DataFrame(index=market.index, columns=names, dtype="boolean")
+    result["csi300_close"] = np.nan
+    with qlib_provider(config, SplitMode.EVOLUTION) as provider:
+        for period, rows in zip(periods, masks, strict=True):
+            start, end = str(period.start_date), str(period.end_date)
+            sessions = pd.DatetimeIndex(provider.calendar(start, end))
+            if not rows.any():
+                continue
+            if not dates[rows].isin(sessions).all():
+                raise ValueError("Diagnostic panel contains off-calendar dates")
+            if "csi300" in (config.universe.primary, *config.universe.generalization):
+                benchmark = provider.features([BENCHMARKS["csi300"]], ["$close"], start, end)
+                close = benchmark["$close"].droplevel("instrument")
+                result.loc[rows, "csi300_close"] = close.reindex(dates[rows]).to_numpy()
+            # Match using the exchange calendar, not the next membership observation.
+            # The final signal in each split deliberately has no matching session.
+            next_day = pd.Series(sessions[1:], index=sessions[:-1])
+            codes = symbols[rows].unique()
+            for offset in range(0, len(codes), 32):
+                batch = codes[offset : offset + 32]
+                mask = rows & symbols.isin(batch) & dates.isin(next_day.index)
+                if not mask.any():
+                    continue
+                quotes = provider.features(
+                    batch.tolist(),
+                    ["$open_limit_up", "$open_limit_down", "$is_suspended"],
+                    start,
+                    end,
+                )
+                lookup = pd.MultiIndex.from_arrays(
+                    [symbols[mask], next_day.reindex(dates[mask])],
+                    names=["instrument", "datetime"],
+                )
+                flags = quotes.reorder_levels(lookup.names).reindex(lookup)
+                for source, name in zip(flags, names, strict=True):
+                    result.loc[mask, name] = pd.array(flags[source], dtype="boolean")
+    return result
 
 
 def load_alpha158(

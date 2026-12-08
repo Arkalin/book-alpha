@@ -87,6 +87,13 @@ def _load_runtime_context(
     )
     if any(not df.index.equals(label.index) for label in labels.values()):
         raise ValueError("Market data and forward return indexes are misaligned")
+    diagnostic_frame = None
+    if services.load_diagnostic_context is not None:
+        aux = services.load_diagnostic_context(base, df)
+        if not df.index.equals(aux.index):
+            raise ValueError("Diagnostic context is not aligned with factor inputs")
+        diagnostic_frame = df.join(aux)
+        diagnostic_frame.attrs = df.attrs.copy()
     return RuntimeContext(
         exp_id=exp_id,
         run_dir=run_dir,
@@ -96,6 +103,7 @@ def _load_runtime_context(
         labels=labels,
         alpha158_factors={column: alpha158[column] for column in alpha158},
         evaluator=services.evaluator_factory(config, mode=mode),
+        diagnostic_frame=diagnostic_frame,
         on_event=on_event,
     )
 
@@ -580,7 +588,7 @@ def build_evolution_graph(
         signal = sandbox_signals.pop((id(ctx), node_id))
         report: DiagnosisReport = ctx.evaluator.evaluate(
             signal,
-            ctx.df,
+            ctx.diagnostic_frame if ctx.diagnostic_frame is not None else ctx.df,
             ctx.labels,
             factor_id=node_id,
             pool_factors=ctx.pool_factors,
