@@ -13,6 +13,8 @@ from bookalpha.schemas import FactorFamily, Transferability
 Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 Ratio = Annotated[float, Field(ge=0, le=1)]
 PARSER_VERSION = "physical-pages-v1"
+AnnotationMode = Literal["local_rules_v1", "local_rules_v2", "openai"]
+ReviewMode = Literal["human_attestation", "independent_agent_audit"]
 
 
 class PlanModel(BaseModel):
@@ -92,14 +94,32 @@ class Acceptance(PlanModel):
     query_model_config: str = Field(min_length=1)
     remediation_queries_sha256: Digest
     alpha_queries: list[AlphaQuery] = Field(min_length=1)
-    reviewed_cards: str | None = None
+    reviewed_cards: str | None = Field(default=None, min_length=1)
     reviewed_cards_sha256: Digest | None = None
+    review_mode: ReviewMode = "human_attestation"
+    reviewer_id: str | None = Field(default=None, min_length=1)
+    reviewer_model: str | None = Field(default=None, min_length=1)
+    evidence_manifest_path: str | None = Field(default=None, min_length=1)
+    evidence_manifest_sha256: Digest | None = None
     min_alpha_top5: Ratio = 0.8
 
     @model_validator(mode="after")
     def validate_review(self) -> Acceptance:
         if (self.reviewed_cards is None) != (self.reviewed_cards_sha256 is None):
             raise ValueError("Provide both the card review path and its SHA-256")
+        agent_metadata = (
+            self.reviewer_id,
+            self.reviewer_model,
+            self.evidence_manifest_path,
+            self.evidence_manifest_sha256,
+        )
+        if self.review_mode == "independent_agent_audit":
+            if not self.reviewed_cards or not all(
+                value and value.strip() for value in agent_metadata
+            ):
+                raise ValueError("Independent agent audit requires reviewer and evidence metadata")
+        elif any(value is not None for value in agent_metadata):
+            raise ValueError("Agent audit metadata requires independent_agent_audit")
         if len({row.id for row in self.alpha_queries}) != len(self.alpha_queries):
             raise ValueError("Duplicate alpha query IDs")
         return self
@@ -109,7 +129,8 @@ class BuildPlan(PlanModel):
     schema_version: Literal[1]
     release: Literal["strict", "preview"]
     expected_sources: list[ExpectedSource] = Field(min_length=1)
-    alpha_annotation_mode: Literal["local_rules_v1", "openai"]
+    alpha_annotation_mode: AnnotationMode
+    ocr_workers: int = Field(default=1, ge=1, le=2)
     remediation: CertifiedArchive
     cache_dir: str = Field(min_length=1)
     acceptance: Acceptance | None = None
@@ -163,4 +184,8 @@ def load_build_plan(path: str | Path) -> BuildPlan:
         plan.acceptance.query_model_config = relative(plan.acceptance.query_model_config)
         if plan.acceptance.reviewed_cards:
             plan.acceptance.reviewed_cards = relative(plan.acceptance.reviewed_cards)
+        if plan.acceptance.evidence_manifest_path:
+            plan.acceptance.evidence_manifest_path = relative(
+                plan.acceptance.evidence_manifest_path
+            )
     return plan

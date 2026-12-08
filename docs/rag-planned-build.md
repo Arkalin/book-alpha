@@ -27,7 +27,10 @@ experiment or touch market inputs to build or validate the libraries.
    not rerun the certification bundle's build script.
 4. Start the existing local model adapter and verify `/health` lists the
    certified E5 and rerank models. The tagging endpoint is not needed for
-   `local_rules_v1`. The ONNX adapter does not serve OpenAI chat completions.
+   `local_rules_v1` or `local_rules_v2`. V1 remains available for replay.
+   V2 composes local evidence into source-language mechanism and diagnostic cards
+   and keeps its private annotation cache separate from V1. The ONNX adapter
+   does not serve OpenAI chat completions.
 
 ```sh
 "$bundle/.venv/bin/python" "$bundle/local_models.py" --port 18766
@@ -48,12 +51,19 @@ python scripts/ingest_books.py --config "$PRIVATE/rag-preview.yaml" \
 Preview returns a staged UUID and two archives. It does not write a current
 pointer. Its manifest next to the alpha ZIP includes coverage, quarantined
 counts, OCR diagnostics, normalized record content SHA and archive SHA values.
-The private cache contains source text and annotation audit records. OCR retries
+The private cache contains source text and annotation audit records. V2 records
+original character spans, the use of the card, and any whitelisted proxy IDs
+and daily fields; these are not public fields. Source fields in the card are
+the inputs the author actually needs, not the fields used by a local proxy.
+OCR retries
 only missing/failed pages on rebuild and doesn't treat a JBIG2 warning as
 success. Inspect rendering warnings; two Poppler renderers can both fail on
 the same page. Poppler/Vision do not certify equations, tables, columns or
 footnotes. A fallback heading such as “Physical pages 21-40” is not an original
-chapter, and EPUB locators are not printed pages.
+chapter, and EPUB locators are not printed pages. Set top-level `ocr_workers: 2`
+for two pages of the same book in parallel, or omit it for serial OCR. Each
+page has its own scratch directory; page order and existing OCR cache keys
+are unchanged.
 
 ## Lock acceptance before publication
 
@@ -106,12 +116,40 @@ ocr_pages:
     edit_distance: 5
 ```
 
-For each OCR book, include at least three reviewed physical pages across the
-book (or all pages if fewer). Edit distance is measured against a human
-transcription, not Vision confidence. The gate requires at least 90% faithful
-reviewed cards, no bad source locations or leakage, and at most 10% character
-error per sampled OCR page. Review labels are human attestations, not generated
-by the script. Local rules may quarantine substantial text and can miss
+The default `acceptance.review_mode: human_attestation` requires a human to
+check and attest the review, including independent human transcriptions for
+at least three reviewed physical pages per OCR book (or all pages if fewer).
+Edit distance is measured against a reference transcription, not Vision
+confidence.
+
+When policy permits a separate agent to review the actual source pages and
+locators instead, set `acceptance.review_mode: independent_agent_audit`.
+Provide `reviewer_id`, `reviewer_model`, `evidence_manifest_path` and
+`evidence_manifest_sha256` as well as the same reviewed-cards file and SHA.
+The evidence manifest is a private JSON or YAML object:
+
+```yaml
+schema_version: 1
+review_mode: independent_agent_audit
+reviewer_id: "<independent reviewer identity>"
+reviewer_model: "<reviewer model and version>"
+alpha_content_sha256: "<same candidate content SHA>"
+reviewed_cards_sha256: "<same review file SHA>"
+```
+
+The independent reviewer must check at least one searchable card per source
+against its actual locator and independently transcribe at least three
+physical pages per OCR source. Keep review evidence, sampling rationale and
+reference transcriptions in restricted storage. The builder checks digests,
+references and gate results; it cannot establish who inspected the sources
+or infer whether the underlying evidence is genuine. The release manifest
+records the selected mode and the verified evidence digest; agent audit
+results are never entered under `human_review`.
+
+Both modes require at least 90% faithful reviewed cards, no bad source
+locations or leakage, at most 10% character error on **every** sampled OCR
+page, alpha Top-5 of at least 80%, and unchanged remediation regression and
+isolation checks. Local rules may quarantine substantial text and can miss
 mechanisms or misclassify negation; review and adjust only using the authorized
 books, not market results. The optional `openai` annotation mode sends source
 text to a separate OpenAI-compatible tagger; use it only where the source
@@ -128,7 +166,7 @@ python scripts/ingest_books.py --config "$PRIVATE/rag-release.yaml" \
 Strict publication requires both libraries, matched FAISS/BM25/record counts
 and metadata, 384-dimensional certified model-compatible indexes, unique IDs,
 per-source coverage, at least 19/21 remediation Top-1 and all 21 Top-3 with all
-19 cards retrieved, and the alpha and human audit gates above. Failure leaves
+19 cards retrieved, and the alpha and review gates above. Failure leaves
 the existing pointer unchanged; private parse/OCR caches remain usable. The
 same-pair build lock prevents concurrent publishers. After a hard kill,
 remove a stale `current-*.build-lock` only after checking that the writer is

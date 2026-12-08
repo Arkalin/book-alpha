@@ -6,11 +6,11 @@ import hashlib
 import json
 import os
 import platform
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
 from zipfile import ZipFile
@@ -22,11 +22,20 @@ from bookalpha.config import LLMConfig, RAGConfig, load_llm_config
 from bookalpha.schemas import ChunkMetadata, KnowledgeCard, LibraryType
 
 from . import providers
-from .build_plan import PARSER_VERSION, Acceptance, BuildPlan, Digest, ExpectedSource, PlanModel
+from .build_plan import (
+    PARSER_VERSION,
+    Acceptance,
+    AnnotationMode,
+    BuildPlan,
+    Digest,
+    ExpectedSource,
+    PlanModel,
+)
 from .certified import check_remediation_queries, import_certified, verify_index
 from .index import IndexLayout, LibraryIndex, write_index
 from .ingest import Section, _epub_section_chunks, _records
-from .local_tags import RULE_VERSION, NoMechanism, annotate_local
+from .local_tags import RULE_VERSION, RULES, NoMechanism, annotate_local, annotate_local_v2
+from .local_tags_v2 import RULESET_SHA256, VERSION_V2
 from .parsing import prose_passages
 from .pdf import load_poppler, load_vision_ocr, private_cache, save_private_json, sha256_file
 from .retriever import HybridRetriever
@@ -34,6 +43,37 @@ from .retriever import HybridRetriever
 _IDEA = LibraryType.ALPHA_IDEA
 _REMEDY = LibraryType.REMEDIATION
 _ANNOTATION_SCHEMA_VERSION = 1
+_V1_RULESET_SHA256 = hashlib.sha256(repr(RULES).encode()).hexdigest()
+
+
+def _annotation_identity(mode: AnnotationMode, llm: LLMConfig) -> dict[str, str | None]:
+    if mode == "openai":
+        return {"rule_version": llm.roles.offline_tagger.model, "ruleset_sha256": None}
+    version, digest = {
+        "local_rules_v1": (RULE_VERSION, _V1_RULESET_SHA256),
+        "local_rules_v2": (VERSION_V2, RULESET_SHA256),
+    }[mode]
+    return {"rule_version": version, "ruleset_sha256": digest}
+
+
+def _annotation_cache_key(audit: dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(audit, sort_keys=True).encode()).hexdigest()
+
+
+def _cached_annotation(path: Path, text: str, *, strict: bool) -> providers.Annotation | None:
+    try:
+        prior = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        return None
+    if prior.get("rejected"):
+        raise NoMechanism("Cached absence of an eligible mechanism")
+    if prior.get("annotation"):
+        return providers.validate_annotation(
+            providers.Annotation.model_validate(prior["annotation"]),
+            source_text=text,
+            strict=strict,
+        )
+    return None
 
 
 def _qualified_text(text: str, minimum: int) -> bool:
@@ -46,6 +86,8 @@ def _extract(
     expected: ExpectedSource,
     config: RAGConfig,
     cache: Path,
+    *,
+    ocr_workers: int = 1,
 ) -> tuple[list[tuple[str, Iterator[Section]]], dict[str, Any]]:
     if expected.parser == "epub":
         from .epub import read_epub
@@ -65,6 +107,7 @@ def _extract(
             path,
             cache_dir=cache,
             languages=expected.language,
+            ocr_workers=ocr_workers,
         )
     )
 
@@ -111,7 +154,9 @@ def _alpha_source_records(
     path = (root / expected.relpath).resolve(strict=True)
     if not path.is_relative_to(root) or sha256_file(path) != expected.sha256:
         raise ValueError(f"Source SHA-256 or path mismatch: {expected.relpath}")
-    units, parser_details = _extract(path, expected, config, private_cache(cache / "ocr"))
+    units, parser_details = _extract(
+        path, expected, config, private_cache(cache / "ocr"), ocr_workers=plan.ocr_workers
+    )
     policy = expected.coverage_policy
     exceptions = set(policy.except_units)
     if not exceptions <= set(range(1, len(units) + 1)):
@@ -125,6 +170,20 @@ def _alpha_source_records(
         audit_cache / f"{expected.parser}-{PARSER_VERSION}.json",
         {"source": expected.relpath, "units": [text for text, _ in units]},
     )
+    mode = plan.alpha_annotation_mode
+    identity = _annotation_identity(mode, llm)
+
+    def remote(text: str, source: dict[str, Any], *, audit: dict[str, Any]) -> providers.Annotation:
+        return providers.validate_annotation(
+            providers.annotate(text, source, llm), source_text=text
+        )
+
+    dispatch: dict[AnnotationMode, Callable[..., providers.Annotation]] = {
+        "local_rules_v1": annotate_local,
+        "local_rules_v2": annotate_local_v2,
+        "openai": remote,
+    }
+    annotate = dispatch[mode]
 
     def sections() -> Iterator[Section]:
         nonlocal ordinal, unit
@@ -150,31 +209,28 @@ def _alpha_source_records(
             "parser_settings": parser_details.get("ocr_settings", {}),
             "input_sha256": hashlib.sha256(text.encode()).hexdigest(),
             "schema_version": _ANNOTATION_SCHEMA_VERSION,
-            "rule_version": RULE_VERSION
-            if plan.alpha_annotation_mode == RULE_VERSION
-            else llm.roles.offline_tagger.model,
+            "rule_version": identity["rule_version"],
             "source_location": source,
         }
-        key = hashlib.sha256(json.dumps(audit, sort_keys=True).encode()).hexdigest()
-        cached = audit_cache / (key + ".json")
+        # Replay legacy v1 entries only in v1; neither v2 nor OpenAI can see those rejects.
+        legacy = (
+            audit_cache / (_annotation_cache_key(audit) + ".json") if mode == RULE_VERSION else None
+        )
+        audit.update(alpha_annotation_mode=mode, **identity)
+        cached = audit_cache / (_annotation_cache_key(audit) + ".json")
+        replayed = False
         try:
-            if plan.alpha_annotation_mode == RULE_VERSION:
-                try:
-                    prior = json.loads(cached.read_bytes())
-                except (OSError, ValueError):
-                    prior = {}
-                if prior.get("rejected"):
-                    raise NoMechanism("Cached absence of an eligible mechanism")
-                if prior.get("annotation"):
-                    return providers.validate_annotation(
-                        providers.Annotation.model_validate(prior["annotation"]),
-                        source_text=text,
-                    )
-                tags = annotate_local(text, source, audit=audit)
-            else:
-                tags = providers.validate_annotation(
-                    providers.annotate(text, source, llm), source_text=text
-                )
+            if mode != "openai":
+                for candidate in (cached, legacy):
+                    if candidate is None or not candidate.is_file():
+                        continue
+                    replayed = True
+                    if prior := _cached_annotation(
+                        candidate, text, strict=mode == "local_rules_v2"
+                    ):
+                        return prior
+                    replayed = False
+            tags = annotate(text, source, audit=audit)
             audit["annotation"] = tags.model_dump(mode="json")
             return tags
         except (NoMechanism, providers.UnsafeAnnotation) as exc:
@@ -182,7 +238,7 @@ def _alpha_source_records(
             rejected += 1
             raise
         finally:
-            if not cached.exists():
+            if not replayed and not cached.exists():
                 save_private_json(cached, audit)
 
     for chunk, card in _records(sections(), _IDEA, llm, tagger=tag):
@@ -252,6 +308,15 @@ class _Review(PlanModel):
     ocr_pages: list[_OCRReview] = Field(default_factory=list)
 
 
+class _AgentEvidence(PlanModel):
+    schema_version: Literal[1]
+    review_mode: Literal["independent_agent_audit"]
+    reviewer_id: str
+    reviewer_model: str
+    alpha_content_sha256: Digest
+    reviewed_cards_sha256: Digest
+
+
 def _review(
     qa: Acceptance, digest: str, alpha: LibraryIndex, reports: dict[str, Any]
 ) -> dict[str, Any] | None:
@@ -263,18 +328,36 @@ def _review(
         raise ValueError("Card review SHA-256 mismatch")
     review = _Review.model_validate(yaml.safe_load(data))
     if review.alpha_content_sha256 != digest:
-        raise ValueError("Human review is not for this exact alpha content")
+        raise ValueError("Review is not for this exact alpha content")
+    evidence = None
+    if qa.review_mode == "independent_agent_audit":
+        assert qa.evidence_manifest_path
+        payload = Path(qa.evidence_manifest_path).read_bytes()
+        if hashlib.sha256(payload).hexdigest() != qa.evidence_manifest_sha256:
+            raise ValueError("Agent evidence manifest SHA-256 mismatch")
+        evidence = _AgentEvidence.model_validate(yaml.safe_load(payload))
+        if (
+            evidence.reviewer_id != qa.reviewer_id
+            or evidence.reviewer_model != qa.reviewer_model
+            or evidence.alpha_content_sha256 != digest
+            or evidence.reviewed_cards_sha256 != qa.reviewed_cards_sha256
+        ):
+            raise ValueError("Agent evidence does not bind this reviewer, content and review")
     ids = {row.chunk_id for row in review.cards}
     if len(ids) != len(review.cards) or not ids <= alpha.positions.keys():
         raise ValueError("Card review references duplicate or unknown cards")
-    reviewed_sources = {alpha.source_positions[alpha.positions[chunk_id]][0] for chunk_id in ids}
+    reviewed_sources = {
+        alpha.source_positions[index][0]
+        for index in (alpha.positions[chunk_id] for chunk_id in ids)
+        if evidence is None or alpha.cards[index].transferability != "non_transferable"
+    }
     faithful = sum(row.faithful for row in review.cards) / len(ids)
     if (
         faithful < 0.9
         or not all(row.location_correct and row.no_leak for row in review.cards)
         or reviewed_sources != reports.keys()
     ):
-        raise ValueError("Human review coverage, faithfulness, location or redaction failed")
+        raise ValueError("Review coverage, faithfulness, location or redaction failed")
     ocr_sources = {name for name, row in reports.items() if row["parser"] == "vision_ocr"}
     ocr_cer: dict[str, dict[int, float]] = {name: {} for name in ocr_sources}
     for ocr in review.ocr_pages:
@@ -286,9 +369,20 @@ def _review(
             raise ValueError("OCR review references an unknown, duplicate or empty page")
         ocr_cer[ocr.relpath][ocr.page] = ocr.edit_distance / ocr.reference_characters
     for source, pages in ocr_cer.items():
-        if len(pages) < min(3, reports[source]["units"]) or max(pages.values()) > 0.1:
-            raise ValueError(f"OCR manual sample count or character error rate failed: {source}")
-    return {"faithful_fraction": faithful, "reviewed_cards": len(ids), "ocr_sample_cer": ocr_cer}
+        minimum = 3 if evidence else min(3, reports[source]["units"])
+        if len(pages) < minimum or max(pages.values()) > 0.1:
+            raise ValueError(f"OCR sample count or character error rate failed: {source}")
+    result: dict[str, Any] = {
+        "faithful_fraction": faithful,
+        "reviewed_cards": len(ids),
+        "ocr_sample_cer": ocr_cer,
+    }
+    if evidence:
+        result["evidence"] = {
+            **evidence.model_dump(mode="json"),
+            "evidence_manifest_sha256": qa.evidence_manifest_sha256,
+        }
+    return result
 
 
 def _source_context(
@@ -483,7 +577,8 @@ def build_planned_indexes(config: RAGConfig, llm: LLMConfig, plan: BuildPlan) ->
             if (qa and query)
             else None
         )
-        human = _review(qa, digest, alpha, reports) if qa else None
+        review = _review(qa, digest, alpha, reports) if qa else None
+        review_mode = qa.review_mode if qa else "human_attestation"
         manifest = paths[_IDEA].with_name("manifest.json")
         cleanup.callback(manifest.unlink, missing_ok=True)
         save_private_json(
@@ -502,9 +597,11 @@ def build_planned_indexes(config: RAGConfig, llm: LLMConfig, plan: BuildPlan) ->
                 "alpha_content_sha256": digest,
                 "alpha_sources": reports,
                 "annotation_mode": plan.alpha_annotation_mode,
-                "rule_version": RULE_VERSION,
+                "alpha_annotation_mode": plan.alpha_annotation_mode,
+                **_annotation_identity(plan.alpha_annotation_mode, llm),
                 "annotation_schema_version": _ANNOTATION_SCHEMA_VERSION,
                 "parser_version": PARSER_VERSION,
+                "ocr_workers": plan.ocr_workers,
                 "platform": platform.platform(),
                 "chunking": config.chunking.model_dump(mode="json"),
                 "retrieval": config.retrieval.model_dump(mode="json"),
@@ -516,7 +613,11 @@ def build_planned_indexes(config: RAGConfig, llm: LLMConfig, plan: BuildPlan) ->
                     else None
                 ),
                 "acceptance": qa_results,
-                "human_review": human,
+                "review_mode": review_mode,
+                "human_review": review if review_mode == "human_attestation" else None,
+                "independent_agent_audit": review
+                if review_mode == "independent_agent_audit"
+                else None,
                 "acceptance_policy": qa.model_dump(mode="json") if qa else None,
             },
         )

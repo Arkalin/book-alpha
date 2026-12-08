@@ -6,6 +6,7 @@ import json
 import os
 import re
 import time
+import unicodedata
 from collections.abc import Callable
 from functools import lru_cache
 from typing import Any
@@ -130,9 +131,45 @@ def annotate(text: str, source: dict[str, Any], cfg: LLMConfig) -> Annotation:
 _LATEX = r"\\(?:begin\{|frac\{|\[|\()|\$[^\$\n]+\$|\$\$"
 _FORMULA = re.compile(_LATEX + r"|[∑∏∫√∂≤≥]|\b[\w.)\]]+\s*[:+*/-]?=\s*[^=\s]")
 _PROSE_TOKENS = re.compile(r"[\u3400-\u9fff]|[a-z0-9_]+", re.I)
+_RECIPE = re.compile(
+    r"[\d=`\\{}<>≤≥±×÷∑∏∫√∂]|"
+    r"\b(?:def|import|function|pip install|for \w+ in)\s+\w+|"
+    r"\breturn\s+\w+\s*[.(\[]|"
+    r"\b\w+\s*\([^)]*[,=][^)]*\)",
+    re.I,
+)
 
 
-def validate_annotation(tags: Annotation, *, source_text: str | None = None) -> Annotation:
+def _redaction_tokens(text: str) -> list[str]:
+    normalized = unicodedata.normalize("NFKC", text).casefold()
+    normalized = re.sub(r"(?<=\w)[-‐‑\u00ad][ \t]*\r?\n[ \t]*(?=\w)", "", normalized)
+    normalized = re.sub(r"[\u00ad\u200b-\u200f\ufeff]", "", normalized)
+    return _PROSE_TOKENS.findall(normalized)
+
+
+def _token_runs(tokens: list[str], size: int, cjk: bool | None) -> set[tuple[str, ...]]:
+    runs = set()
+    for index in range(len(tokens) - size + 1):
+        window = tuple(tokens[index : index + size])
+        scripts = {"\u3400" <= token[0] <= "\u9fff" for token in window}
+        if scripts == ({True, False} if cjk is None else {cjk}):
+            runs.add(window)
+    return runs
+
+
+def _strict_redaction(visible: list[str], source_text: str) -> None:
+    normalized = unicodedata.normalize("NFKC", " ".join(visible))
+    if _RECIPE.search(normalized) or _FORMULA.search(normalized):
+        raise UnsafeAnnotation("Visible card contains code, a formula, or precise parameters")
+    src, output = _redaction_tokens(source_text), _redaction_tokens(normalized)
+    for minimum, cjk in ((8, False), (20, True), (14, None)):
+        if _token_runs(src, minimum, cjk) & _token_runs(output, minimum, cjk):
+            raise UnsafeAnnotation("Visible card copies a normalized run of source text")
+
+
+def validate_annotation(
+    tags: Annotation, *, source_text: str | None = None, strict: bool = False
+) -> Annotation:
     """Validate shared claims; planned builds additionally gate model-visible prose."""
     prose = [
         tags.mechanism_summary,
@@ -162,8 +199,10 @@ def validate_annotation(tags: Annotation, *, source_text: str | None = None) -> 
             for name in [*tags.required_fields, *tags.unimplementable_fields]
         ):
             raise UnsafeAnnotation("Card fields must be canonical identifiers")
-        source = _PROSE_TOKENS.findall(source_text.lower())
-        for field in visible:
+        if strict:
+            _strict_redaction(visible, source_text)
+        source = _PROSE_TOKENS.findall(source_text.lower()) if not strict else []
+        for field in visible if not strict else ():
             tokens = _PROSE_TOKENS.findall(field.lower())
             for length, cjk in ((9, False), (24, True)):
                 # Match runs of words (English) or characters (Chinese), not isolated keywords.

@@ -8,10 +8,14 @@ import os
 import platform
 import re
 import selectors
+import signal
 import subprocess
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
+from threading import Event
 from time import monotonic
 from typing import Any
 
@@ -20,6 +24,16 @@ from pydantic import BaseModel, ConfigDict, Field
 OCR_RULE_VERSION = "vision-v1"
 _HELPER = Path(__file__).resolve().parents[3] / "scripts" / "vision_ocr.swift"
 _MAX_OUTPUT = 64 * 1024 * 1024
+_OCR_STOP: ContextVar[Event | None] = ContextVar("ocr_stop", default=None)
+
+
+class _OCRCancelled(Exception):
+    pass
+
+
+def _check_cancel(stop: Event | None) -> None:
+    if stop is not None and stop.is_set():
+        raise _OCRCancelled
 
 
 @dataclass
@@ -57,9 +71,15 @@ def _command(
     argv: list[str], *, timeout: int = 180, max_output: int = _MAX_OUTPUT
 ) -> tuple[bytes, bytes]:
     deadline = monotonic() + timeout
+    stop = _OCR_STOP.get()
+    _check_cancel(stop)
     with (
         subprocess.Popen(
-            argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env={**os.environ, "LC_ALL": "C"}
+            argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env={**os.environ, "LC_ALL": "C"},
+            start_new_session=True,
         ) as proc,
         selectors.DefaultSelector() as selector,
     ):
@@ -68,11 +88,14 @@ def _command(
         selector.register(proc.stderr, selectors.EVENT_READ, bytearray())
         output = selector.get_key(proc.stdout).data
         errors = selector.get_key(proc.stderr).data
+        completed = False
         try:
             while selector.get_map():
-                ready = selector.select(max(0, deadline - monotonic()))
-                if not ready or monotonic() >= deadline:
+                _check_cancel(stop)
+                remaining = deadline - monotonic()
+                if remaining <= 0:
                     raise TimeoutError(f"{argv[0]} exceeded its deadline")
+                ready = selector.select(remaining if stop is None else min(remaining, 0.1))
                 for key, _ in ready:
                     block = os.read(key.fd, 65536)
                     if not block:
@@ -81,11 +104,25 @@ def _command(
                         key.data.extend(block)
                         if len(output) + len(errors) > max_output:
                             raise ValueError(f"{argv[0]} exceeded its output limit")
-            if proc.wait(timeout=max(0, deadline - monotonic())):
-                raise ValueError(f"{argv[0]} exited unsuccessfully")
+            while True:
+                _check_cancel(stop)
+                remaining = max(0, deadline - monotonic())
+                try:
+                    status = proc.wait(timeout=remaining if stop is None else min(remaining, 0.1))
+                except subprocess.TimeoutExpired:
+                    if monotonic() >= deadline:
+                        raise
+                    continue
+                if status:
+                    raise ValueError(f"{argv[0]} exited unsuccessfully")
+                completed = True
+                break
         finally:
-            if proc.poll() is None:
-                proc.kill()
+            if not completed:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
         return bytes(output), bytes(errors)
 
 
@@ -161,6 +198,69 @@ class OCRPage(BaseModel):
     confidence: float = Field(ge=0, le=1)
 
 
+@dataclass
+class _PageResult:
+    text: str = ""
+    warnings: str = ""
+    failure: str = ""
+    cache_hit: bool = False
+
+
+def _vision_page(
+    path: Path,
+    page: int,
+    binary: str,
+    location: Path,
+    settings: dict[str, Any],
+    stop: Event | None,
+) -> _PageResult:
+    _check_cancel(stop)
+    attempts = []
+    for renderer, dpi in zip(("pdftoppm", "pdftocairo"), settings["render_dpis"], strict=True):
+        key = json.dumps([settings, page, renderer, dpi], sort_keys=True).encode()
+        attempts.append((renderer, dpi, location / (hashlib.sha256(key).hexdigest() + ".json")))
+    for renderer, _, cached in attempts:
+        try:
+            row = OCRPage.model_validate_json(cached.read_bytes())
+        except (ValueError, FileNotFoundError):
+            continue
+        if row.text or renderer == "pdftocairo":
+            warning = "Used cached alternate high-DPI renderer" if renderer == "pdftocairo" else ""
+            return _PageResult(row.text, warnings=warning, cache_hit=True)
+
+    result = _PageResult()
+    token = _OCR_STOP.set(stop)
+    try:
+        with TemporaryDirectory(prefix=f"page-{page}-", dir=Path(binary).parent) as directory:
+            image = Path(directory) / "page.png"
+            for renderer, dpi, cached in attempts:
+                _check_cancel(stop)
+                try:
+                    row = _recognize(
+                        path, page, image, binary, renderer, dpi, settings["languages"]
+                    )
+                except (OSError, TimeoutError, ValueError, subprocess.TimeoutExpired) as exc:
+                    msg = str(exc) if type(exc) is ValueError else type(exc).__name__
+                    result.failure = f"{renderer}: {msg}"
+                    result.warnings = "; ".join(filter(None, (result.warnings, result.failure)))
+                    save_private_json(cached.with_suffix(".failure"), result.failure)
+                    continue
+                save_private_json(cached, row.model_dump(mode="json"))
+                cached.with_suffix(".failure").unlink(missing_ok=True)
+                result.text = row.text
+                # Try high DPI for clean blank pages as well as renderer failures.
+                if row.text or renderer == "pdftocairo":
+                    result.failure = ""
+                    if renderer == "pdftocairo":
+                        result.warnings = "; ".join(
+                            filter(None, (result.warnings, "Used alternate high-DPI renderer"))
+                        )
+                    break
+    finally:
+        _OCR_STOP.reset(token)
+    return result
+
+
 def load_vision_ocr(
     path: Path,
     *,
@@ -168,12 +268,15 @@ def load_vision_ocr(
     languages: str,
     dpi: int = 180,
     retry_dpi: int = 270,
+    ocr_workers: int = 1,
 ) -> PhysicalPDF:
     if platform.system() != "Darwin":
         raise RuntimeError("Vision OCR requires macOS")
     path = path.resolve(strict=True)
     if languages not in {"zh-Hans,en-US", "en-US"} or not 96 <= dpi < retry_dpi <= 300:
         raise ValueError("Unsupported Vision OCR languages or DPI")
+    if type(ocr_workers) is not int or not 1 <= ocr_workers <= 2:
+        raise ValueError("Vision OCR supports one or two page workers")
     count = _page_count(path)
     source = sha256_file(path)
     location = private_cache(private_cache(cache_dir) / source)
@@ -195,56 +298,43 @@ def load_vision_ocr(
         result = PhysicalPDF(
             ["" for _ in range(count)], _outline(path, count, helper=[binary]), settings=settings
         )
-        image = tmp / "page.png"
-        for page in range(1, count + 1):
-            attempts = []
-            for renderer, resolution in (("pdftoppm", dpi), ("pdftocairo", retry_dpi)):
-                key = json.dumps([settings, page, renderer, resolution], sort_keys=True).encode()
-                cached = location / (hashlib.sha256(key).hexdigest() + ".json")
-                attempts.append((renderer, resolution, cached))
-            ready = False
-            for renderer, _, cached in attempts:
+
+        def collect(page: int, row: _PageResult) -> None:
+            result.pages[page - 1] = row.text
+            result.cache_hits += row.cache_hit
+            if row.warnings:
+                result.warnings[page] = row.warnings
+            if row.failure:
+                result.failed_pages[page] = row.failure
+
+        if ocr_workers == 1:
+            for page in range(1, count + 1):
+                collect(page, _vision_page(path, page, binary, location, settings, None))
+        else:
+            stop = Event()
+            completed: dict[int, _PageResult] = {}
+            with ThreadPoolExecutor(max_workers=ocr_workers) as pool:
+                pending: dict[Future[_PageResult], int] = {}
+
+                def receive() -> None:
+                    ready, _ = wait(pending, return_when=FIRST_COMPLETED)
+                    for future in ready:
+                        completed[pending.pop(future)] = future.result()
+
                 try:
-                    row = OCRPage.model_validate_json(cached.read_bytes())
-                except (ValueError, FileNotFoundError):
-                    continue
-                if row.text or renderer == "pdftocairo":
-                    result.pages[page - 1] = row.text
-                    result.cache_hits += 1
-                    if renderer == "pdftocairo":
-                        result.warnings[page] = "Used cached alternate high-DPI renderer"
-                    ready = True
-                    break
-            if ready:
-                continue
-            for renderer, resolution, cached in attempts:
-                try:
-                    row = _recognize(path, page, image, binary, renderer, resolution, languages)
-                except (OSError, TimeoutError, ValueError, subprocess.TimeoutExpired) as exc:
-                    msg = str(exc) if type(exc) is ValueError else type(exc).__name__
-                    reason = f"{renderer}: {msg}"
-                    result.warnings[page] = "; ".join(
-                        filter(None, (result.warnings.get(page), reason))
-                    )
-                    result.failed_pages[page] = reason
-                    # Persist failure diagnostics, not a reusable failed result.
-                    save_private_json(cached.with_suffix(".failure"), reason)
-                    continue
-                save_private_json(cached, row.model_dump(mode="json"))
-                cached.with_suffix(".failure").unlink(missing_ok=True)
-                # Try the higher resolution result for blank pages too. Blank isn't a failure
-                # if both clean renders identify no text; coverage handles it explicitly.
-                result.pages[page - 1] = row.text
-                if row.text or renderer == "pdftocairo":
-                    result.failed_pages.pop(page, None)
-                    if renderer == "pdftocairo":
-                        detail = result.warnings.get(page)
-                        result.warnings[page] = (
-                            f"{detail}; used alternate high-DPI renderer"
-                            if detail
-                            else "Used alternate high-DPI renderer"
+                    for page in range(1, count + 1):
+                        future = pool.submit(
+                            _vision_page, path, page, binary, location, settings, stop
                         )
-                    break
+                        pending[future] = page
+                        if len(pending) == ocr_workers:
+                            receive()
+                    while pending:
+                        receive()
+                finally:
+                    stop.set()
+            for page in range(1, count + 1):
+                collect(page, completed[page])
         return result
 
 

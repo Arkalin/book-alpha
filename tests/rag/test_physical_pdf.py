@@ -2,6 +2,9 @@
 
 import platform
 import shutil
+import sys
+from threading import Event
+from time import monotonic
 
 import pytest
 
@@ -121,8 +124,89 @@ def test_real_vision_ocr_on_synthetic_two_page_pdf(tmp_path):
     source = tmp_path / "synthetic.pdf"
     make_pdf(source, [["Synthesized receipt"], ["Artificial inventory"]])
     options = {"cache_dir": tmp_path / "cache", "languages": "en-US"}
-    initial = pdf.load_vision_ocr(source, **options)
+    initial = pdf.load_vision_ocr(source, **options, ocr_workers=2)
     assert not initial.failed_pages and initial.cache_hits == 0
     assert "receipt" in initial.pages[0].lower() and "inventory" in initial.pages[1].lower()
     cached = pdf.load_vision_ocr(source, **options)
     assert cached.cache_hits == 2 and cached.pages == initial.pages
+
+
+def test_two_workers_are_isolated_and_assemble_physical_order(tmp_path, monkeypatch):
+    source = tmp_path / "mock.pdf"
+    source.touch()
+    monkeypatch.setattr(pdf.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(pdf, "_page_count", lambda *a: 3)
+    monkeypatch.setattr(pdf, "_outline", lambda *a, **k: {})
+    monkeypatch.setattr(pdf, "_command", lambda *a, **k: (b"3\n", b""))
+    second_done = Event()
+    parallel = True
+    completed = []
+    directories = {}
+
+    def recognize(path, page, image, binary, renderer, dpi, languages):
+        directories.setdefault(page, image.parent)
+        assert directories[page] == image.parent
+        image.write_text(str(page))
+        if page == 2 and renderer == "pdftoppm":
+            raise ValueError("JBIG2")
+        if page == 1 and parallel:
+            assert second_done.wait(3)
+        assert image.read_text() == str(page)
+        completed.append(page)
+        if page == 2:
+            second_done.set()
+        return pdf.OCRPage(text=f"Page {page}", confidence=0.9)
+
+    monkeypatch.setattr(pdf, "_recognize", recognize)
+    opts = {"cache_dir": tmp_path / "two", "languages": "en-US"}
+    two = pdf.load_vision_ocr(source, **opts, ocr_workers=2)
+    assert completed.index(2) < completed.index(1)
+    assert len(set(directories.values())) == 3
+    assert not any(p.exists() for p in directories.values())
+    assert two.pages == ["Page 1", "Page 2", "Page 3"] and two.failed_pages == {}
+    assert "JBIG2" in two.warnings[2]
+    serial_warm = pdf.load_vision_ocr(source, **opts)
+    assert serial_warm.settings == two.settings
+    assert serial_warm.cache_hits == 3 and serial_warm.pages == two.pages
+    parallel = False
+    directories.clear()
+    serial_cold = pdf.load_vision_ocr(source, cache_dir=tmp_path / "one", languages="en-US")
+    assert serial_cold == two
+
+
+def test_interrupt_cancels_subprocess_and_cleans_page_directory(tmp_path, monkeypatch):
+    source = tmp_path / "mock.pdf"
+    source.touch()
+    monkeypatch.setattr(pdf.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(pdf, "_page_count", lambda *a: 2)
+    monkeypatch.setattr(pdf, "_outline", lambda *a, **k: {})
+    command = pdf._command
+    monkeypatch.setattr(pdf, "_command", lambda *a, **k: (b"3\n", b""))
+    started = Event()
+    worker_directories = []
+    popen = pdf.subprocess.Popen
+
+    def start_process(*args, **kwargs):
+        child = popen(*args, **kwargs)
+        started.set()
+        return child
+
+    monkeypatch.setattr(pdf.subprocess, "Popen", start_process)
+
+    def recognize(path, page, image, binary, renderer, dpi, languages):
+        worker_directories.append(image.parent)
+        command([sys.executable, "-c", "import time; time.sleep(60)"])
+        pytest.fail("Cancellation should stop the subprocess")
+
+    def interrupt(*args, **kwargs):
+        assert started.wait(3)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(pdf, "_recognize", recognize)
+    monkeypatch.setattr(pdf, "wait", interrupt)
+    begin = monotonic()
+    with pytest.raises(KeyboardInterrupt):
+        pdf.load_vision_ocr(source, cache_dir=tmp_path / "cache", languages="en-US", ocr_workers=2)
+    assert monotonic() - begin < 5
+    assert worker_directories and not any(path.exists() for path in worker_directories)
+    assert not list((tmp_path / "cache").rglob("*.failure"))

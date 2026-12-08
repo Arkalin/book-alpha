@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -9,7 +10,7 @@ import yaml
 
 from bookalpha.config import load_llm_config, load_rag_config
 from bookalpha.rag import build_dual_library_indexes, planned_build, providers
-from bookalpha.rag.build_plan import BuildPlan, load_build_plan
+from bookalpha.rag.build_plan import Acceptance, BuildPlan, load_build_plan
 from bookalpha.rag.index import IndexLayout, write_index
 from bookalpha.rag.pdf import PhysicalPDF, sha256_file
 from bookalpha.rag.retriever import HybridRetriever
@@ -172,7 +173,8 @@ def test_bad_certificate_never_touches_existing_pointer_or_leaves_staging(releas
         assert not list((directory / "versions").iterdir())
 
 
-def test_strict_requires_real_staging_acceptance_before_pointer_switch(release, monkeypatch):
+@pytest.mark.parametrize("mode", ["human_attestation", "independent_agent_audit"])
+def test_strict_requires_real_staging_acceptance_before_pointer_switch(release, monkeypatch, mode):
     config, llm, plan, archive = release
     preview = build_dual_library_indexes(config, llm=llm, build_plan=plan)
     db = HybridRetriever(config, llm, index_version=preview["alpha_idea"].parent.name)
@@ -220,6 +222,27 @@ def test_strict_requires_real_staging_acceptance_before_pointer_switch(release, 
             ],
         },
     )
+    if mode == "independent_agent_audit":
+        evidence = archive.parent / "evidence.yaml"
+        evidence.write_text(
+            yaml.safe_dump(
+                {
+                    "schema_version": 1,
+                    "review_mode": mode,
+                    "reviewer_id": "synthetic-external-reviewer",
+                    "reviewer_model": "synthetic-local-model",
+                    "alpha_content_sha256": manifest["alpha_content_sha256"],
+                    "reviewed_cards_sha256": sha256_file(review),
+                }
+            )
+        )
+        plan_values["acceptance"].update(
+            review_mode=mode,
+            reviewer_id="synthetic-external-reviewer",
+            reviewer_model="synthetic-local-model",
+            evidence_manifest_path=str(evidence),
+            evidence_manifest_sha256=sha256_file(evidence),
+        )
     strict = BuildPlan.model_validate(plan_values)
     monkeypatch.setattr(planned_build, "_query_settings", lambda *args: llm)
     layout = IndexLayout(config)
@@ -247,6 +270,172 @@ def test_strict_requires_real_staging_acceptance_before_pointer_switch(release, 
     release_id = published["alpha_idea"].parent.name
     assert layout.published_version() == release_id
     assert layout.release_digest(release_id)
+    manifest = json.loads(published["alpha_idea"].with_name("manifest.json").read_bytes())
+    assert manifest["review_mode"] == mode
+    if mode == "independent_agent_audit":
+        assert manifest["human_review"] is None
+        audit = manifest["independent_agent_audit"]
+        assert audit["evidence"]["evidence_manifest_sha256"] == sha256_file(evidence)
+        evidence.write_text("Modified after the review was frozen.")
+        old = release_id
+        with pytest.raises(ValueError, match="Agent evidence manifest SHA-256 mismatch"):
+            build_dual_library_indexes(config, llm=llm, build_plan=strict)
+        assert layout.published_version() == release_id
+    else:
+        assert manifest["human_review"]["reviewed_cards"] == 2
+        assert manifest["independent_agent_audit"] is None
     published["remediation"].write_bytes(b"tampered release")
     with pytest.raises(ValueError, match="Pinned remediation archive SHA-256"):
         layout.release_digest(release_id)
+
+
+def test_local_versions_do_not_share_positive_or_negative_cache_entries(release, monkeypatch):
+    config, llm, v1, _ = release
+    original = planned_build.annotate_local
+
+    def reject(text, source, *, audit):
+        assert audit["alpha_annotation_mode"] == "local_rules_v1"
+        if source["page"] == 1:
+            raise planned_build.NoMechanism
+        return original(text, source, audit=audit)
+
+    monkeypatch.setattr(planned_build, "annotate_local", reject)
+    build_dual_library_indexes(config, llm=llm, build_plan=v1)
+    cache = Path(v1.cache_dir) / "annotations" / v1.expected_sources[0].sha256
+    for path in cache.glob("*.json"):
+        row = json.loads(path.read_bytes())
+        if row.get("rejected"):
+            # Simulate the exact pre-version-dispatch rejection cache key.
+            row.pop("alpha_annotation_mode")
+            row.pop("ruleset_sha256")
+            key = planned_build._annotation_cache_key(
+                {name: value for name, value in row.items() if name != "rejected"}
+            )
+            path.rename(path.with_name(key + ".json"))
+            break
+    else:
+        pytest.fail("Expected an explicitly rejected v1 chunk")
+    v2 = BuildPlan.model_validate({**v1.model_dump(), "alpha_annotation_mode": "local_rules_v2"})
+    released = build_dual_library_indexes(config, llm=llm, build_plan=v2)
+    manifest = json.loads(released["alpha_idea"].with_name("manifest.json").read_bytes())
+    assert manifest["alpha_annotation_mode"] == "local_rules_v2"
+    assert manifest["annotation_mode"] == "local_rules_v2"
+    assert manifest["alpha_sources"]["source.pdf"]["accepted_cards"] == 2
+    assert len(manifest["ruleset_sha256"]) == 64
+    monkeypatch.setattr(planned_build, "annotate_local", original)
+    replayed = build_dual_library_indexes(config, llm=llm, build_plan=v1)
+    report = json.loads(replayed["alpha_idea"].with_name("manifest.json").read_bytes())
+    assert report["alpha_sources"]["source.pdf"]["quarantined_chunks"] == 1
+    assert report["ruleset_sha256"] != manifest["ruleset_sha256"]
+
+
+def test_plan_rejects_invalid_annotation_mode_workers_and_unattributed_agent_audit(release):
+    _, _, plan, _ = release
+    base = plan.model_dump()
+    for key, invalid in (("alpha_annotation_mode", "local_typo"), ("ocr_workers", 3)):
+        with pytest.raises(ValueError, match=key):
+            BuildPlan.model_validate({**base, key: invalid})
+    qa = {
+        "query_model_config": "config.yaml",
+        "remediation_queries_sha256": "0" * 64,
+        "alpha_queries": [
+            {
+                "id": "one",
+                "query": "test",
+                "language": "en",
+                "factor_family": "momentum",
+                "want_sources": ["source.pdf"],
+            }
+        ],
+        "review_mode": "independent_agent_audit",
+    }
+    with pytest.raises(ValueError, match="requires reviewer and evidence metadata"):
+        BuildPlan.model_validate({**base, "acceptance": qa})
+
+
+def test_only_explicit_openai_uses_remote_tagger(release, monkeypatch):
+    config, llm, plan, _ = release
+    called = []
+
+    def remote(text, source, settings):
+        assert settings is llm
+        called.append(source["page"])
+        return planned_build.annotate_local(text, source)
+
+    monkeypatch.setattr(providers, "annotate", remote)
+    build_dual_library_indexes(config, llm=llm, build_plan=plan)
+    assert called == []
+    values = {**plan.model_dump(), "alpha_annotation_mode": "openai"}
+    paths = build_dual_library_indexes(config, llm=llm, build_plan=BuildPlan.model_validate(values))
+    assert called == [1, 3]
+    manifest = json.loads(paths["alpha_idea"].with_name("manifest.json").read_bytes())
+    assert manifest["offline_tagger"] == llm.roles.offline_tagger.model
+
+
+def test_agent_ocr_review_checks_each_physical_page_not_averaged_cer(tmp_path):
+    digest = "a" * 64
+    review = tmp_path / "review.yaml"
+    evidence = tmp_path / "evidence.yaml"
+    alpha = SimpleNamespace(
+        positions={"source-card": 0},
+        source_positions=[("scan.pdf", 1)],
+        cards=[SimpleNamespace(transferability="proxyable")],
+    )
+    reports = {"scan.pdf": {"parser": "vision_ocr", "parsed_units": [1, 4, 6], "units": 6}}
+    content = {
+        "alpha_content_sha256": digest,
+        "cards": [
+            {"chunk_id": "source-card", "faithful": True, "location_correct": True, "no_leak": True}
+        ],
+        "ocr_pages": [],
+    }
+    metadata = {
+        "schema_version": 1,
+        "review_mode": "independent_agent_audit",
+        "reviewer_id": "external-reviewer",
+        "reviewer_model": "test-model",
+        "alpha_content_sha256": digest,
+    }
+
+    def qa() -> Acceptance:
+        review.write_text(yaml.safe_dump(content))
+        review_sha = sha256_file(review)
+        evidence.write_text(yaml.safe_dump({**metadata, "reviewed_cards_sha256": review_sha}))
+        return Acceptance.model_validate(
+            {
+                "query_model_config": "synthetic.yaml",
+                "remediation_queries_sha256": digest,
+                "alpha_queries": [
+                    {
+                        "id": "one",
+                        "query": "test query",
+                        "language": "en",
+                        "factor_family": "liquidity",
+                        "want_sources": ["scan.pdf"],
+                    }
+                ],
+                "review_mode": metadata["review_mode"],
+                "reviewer_id": metadata["reviewer_id"],
+                "reviewer_model": metadata["reviewer_model"],
+                "reviewed_cards": str(review),
+                "reviewed_cards_sha256": review_sha,
+                "evidence_manifest_path": str(evidence),
+                "evidence_manifest_sha256": sha256_file(evidence),
+            }
+        )
+
+    for page, edits in [(1, 0), (4, 1), (6, 11)]:
+        content["ocr_pages"].append(
+            {
+                "relpath": "scan.pdf",
+                "page": page,
+                "reference_characters": 100,
+                "edit_distance": edits,
+            }
+        )
+        with pytest.raises(ValueError, match="character error rate failed"):
+            planned_build._review(qa(), digest, alpha, reports)
+    content["ocr_pages"][-1]["edit_distance"] = 10
+    assert (
+        planned_build._review(qa(), digest, alpha, reports)["ocr_sample_cer"]["scan.pdf"][6] == 0.1
+    )

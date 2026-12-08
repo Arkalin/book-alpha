@@ -8,6 +8,7 @@ from typing import Any
 
 from bookalpha.schemas.common import AVAILABLE_FIELDS, FactorFamily, Transferability
 
+from .local_tags_v2 import extract_local_v2
 from .providers import _FORMULA, Annotation, validate_annotation
 
 RULE_VERSION = "local_rules_v1"
@@ -242,3 +243,12 @@ def annotate_local(
         )
     identity = source.get("source_path", source.get("book", "unknown"))
     raise NoMechanism(f"No unambiguous mechanism evidence in {identity}")
+
+
+def annotate_local_v2(
+    text: str, source: dict[str, Any], *, audit: dict[str, Any] | None = None
+) -> Annotation:
+    """Distill one locally evidenced argument, or quarantine the original chunk."""
+    if (annotation := extract_local_v2(text, source, audit)) is not None:
+        return annotation
+    raise NoMechanism("No eligible mechanism in the chunk")
