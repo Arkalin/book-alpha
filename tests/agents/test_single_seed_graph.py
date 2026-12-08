@@ -41,11 +41,13 @@ from bookalpha.schemas import (
     NodePayload,
     NodeStatus,
     RejectReasonCategory,
+    RetrievalResult,
     RevisionExtension,
     RevisionPlan,
     SandboxReport,
     SourceClaim,
     SplitMode,
+    Transferability,
 )
 from bookalpha.testing import factors, market, rag
 from bookalpha.utils.diff import compute_code_diff
@@ -116,6 +118,13 @@ def _plan(decision: AgentDecision = AgentDecision.REFINE) -> RevisionPlan:
     )
 
 
+def _retrieve_idea(tools: Sequence[ToolSpec], *, view: str = "mechanism_card") -> None:
+    for tool in tools:
+        if tool.name == "search_alpha_ideas":
+            tool.handler({"query": "price pressure", "view": view})
+            return
+
+
 @dataclass
 class OfflineSeed:
     ctx: RuntimeContext
@@ -137,8 +146,14 @@ class OfflineSeed:
         research_attempts: int = 1,
         plans: Sequence[RevisionPlan | BaseException] = (),
     ) -> None:
+        hypotheses = iter(_hypothesis() for _ in range(research_attempts))
+
+        def research(*, tools: Sequence[ToolSpec], **kwargs: Any) -> HypothesisSpec:
+            _retrieve_idea(tools)
+            return next(hypotheses)
+
+        self.clients["researcher"].complete_structured.side_effect = research
         responses = {
-            "researcher": [_hypothesis() for _ in range(research_attempts)],
             "critic": [_review(decision) for decision in reviews],
             "diagnostician": list(plans),
         }
@@ -284,7 +299,7 @@ def test_auto_accept_persists_and_streams_ordered_events(
     assert node.node_id == _node_id()
     assert node.status == state["terminal_status"] == NodeStatus.ACCEPTED
     assert node.action == AgentDecision.ACCEPT
-    assert node.rag_citations == ["idea-1"]
+    assert node.rag_citations == ["Synthetic Notes, p. 1"]
     assert node.sandbox_report is not None and node.sandbox_report.passed
     assert node.diagnosis is not None and node.diagnosis.factor_id == node.node_id
     assert ctx.evaluated == state["seed_evaluated_delta"] == 1
@@ -361,14 +376,14 @@ def test_initial_critic_retries_persist_siblings(offline: OfflineSeed, exhausted
         research_attempts=2,
     )
 
-    def first_draft(*, tools: Sequence[ToolSpec], **kwargs: Any) -> HypothesisSpec:
-        search = next(tool for tool in tools if tool.name == "search_alpha_ideas")
-        for _ in range(2):
-            search.handler({"query": "price pressure"})
+    calls = iter((2, 1))
+
+    def research(*, tools: Sequence[ToolSpec], **kwargs: Any) -> HypothesisSpec:
+        for _ in range(next(calls)):
+            _retrieve_idea(tools)
         return _hypothesis()
 
-    replies = iter((first_draft, lambda **kwargs: _hypothesis()))
-    offline.clients["researcher"].complete_structured.side_effect = lambda **kw: next(replies)(**kw)
+    offline.clients["researcher"].complete_structured.side_effect = research
     state = offline.run()
     first, second = offline.ctx.nodes
     terminal = NodeStatus.ABANDONED if exhausted else NodeStatus.ACCEPTED
@@ -378,7 +393,7 @@ def test_initial_critic_retries_persist_siblings(offline: OfflineSeed, exhausted
     assert first.reject_reason_category == RejectReasonCategory.PARAM_TWEAKING
     assert first.critic_review == _review(CriticDecision.REJECT)
     assert first.rag_citations == ["Synthetic Notes, p. 1"]
-    assert second.rag_citations == ["idea-1"]
+    assert second.rag_citations == ["Synthetic Notes, p. 1"]
     assert _role_context(offline.clients["researcher"], 1)["prior_critic_feedback"] == [
         _review(CriticDecision.REJECT).model_dump(mode="json")
     ]
@@ -395,6 +410,131 @@ def test_initial_critic_retries_persist_siblings(offline: OfflineSeed, exhausted
         assert second.action == AgentDecision.ABANDON
         offline.evaluator.evaluate.assert_not_called()
     offline.assert_artifacts()
+
+
+@pytest.mark.parametrize("invalid", ["no results", "raw chunk", "non-transferable"])
+def test_single_source_rewrite_checks_only_cards_before_model_review(
+    offline: OfflineSeed, invalid: str
+) -> None:
+    (valid,) = rag.search_alpha_ideas("price pressure")
+    invalid_results: list[RetrievalResult]
+    if invalid == "no results":
+        invalid_results = []
+    elif invalid == "raw chunk":
+        invalid_results = rag.search_alpha_ideas("price pressure", view="raw_chunk")
+    else:
+        invalid_results = [
+            valid.model_copy(update={"transferability": Transferability.NON_TRANSFERABLE})
+        ]
+    offline.ctx.services.search_alpha_ideas = Mock(side_effect=[invalid_results, [valid]])
+    offline.script(research_attempts=2)
+
+    state = offline.run()
+
+    rejected, accepted = offline.ctx.nodes
+    assert [rejected.status, accepted.status] == [NodeStatus.REJECTED, NodeStatus.ACCEPTED]
+    assert rejected.critic_review is not None
+    assert "single_source" in rejected.critic_review.grounding_feedback
+    assert _role_context(offline.clients["researcher"], 1)["prior_critic_feedback"] == [
+        rejected.critic_review.model_dump(mode="json")
+    ]
+    assert _role_order(offline) == ["researcher", "researcher", "critic", "coder"]
+    assert offline.sandbox.call_count == offline.ctx.evaluated == 1
+    assert state["seed_evaluated_delta"] == 1
+
+
+def test_rewrite_cannot_reuse_mechanism_card_from_an_earlier_attempt(offline: OfflineSeed) -> None:
+    attempts = iter((0, 1))
+    hypothesis = _hypothesis()
+
+    def research(*, tools: Sequence[ToolSpec], **kwargs: Any) -> HypothesisSpec:
+        if next(attempts) == 0:
+            _retrieve_idea(tools)
+            return hypothesis.model_copy(update={"source_claim": hypothesis.source_claim * 2})
+        return hypothesis
+
+    offline.script()
+    offline.clients["researcher"].complete_structured.side_effect = research
+
+    state = offline.run()
+
+    first, second = offline.ctx.nodes
+    assert [first.status, second.status] == [NodeStatus.REJECTED, NodeStatus.ABANDONED]
+    assert second.critic_review is not None
+    assert "this attempt" in second.critic_review.grounding_feedback
+    assert hypothesis.source_claim[0].chunk_id in offline.ctx.chunk_library_map
+    assert _role_order(offline) == ["researcher", "researcher"]
+    offline.sandbox.assert_not_called()
+    assert state["seed_evaluated_delta"] == 0
+
+
+@pytest.mark.parametrize("diversity", ["book", "family", "none"])
+def test_cross_synthesis_checks_book_or_factor_family(offline: OfflineSeed, diversity: str) -> None:
+    (original,) = rag.search_alpha_ideas("price pressure")
+    other = original.model_copy(
+        update={
+            "chunk_id": "idea-2",
+            "book": "Another Book" if diversity == "book" else original.book,
+            "factor_family": (
+                FactorFamily.MOMENTUM if diversity == "family" else original.factor_family
+            ),
+        }
+    )
+    offline.ctx.services.search_alpha_ideas = Mock(return_value=[original, other])
+    original_context = rag.get_chapter_context(original.chunk_id)
+    context = original_context.model_copy(
+        update={
+            "chunk_id": other.chunk_id,
+            "book": other.book,
+            "center_chunk": original_context.center_chunk.model_copy(
+                update={
+                    "chunk_id": other.chunk_id,
+                    "book": other.book,
+                    "factor_family": other.factor_family,
+                }
+            ),
+        }
+    )
+    offline.ctx.services.get_chapter_context = Mock(side_effect=[original_context, context])
+    hypothesis = _hypothesis()
+    second_claim = hypothesis.source_claim[0].model_copy(
+        update={"chunk_id": other.chunk_id, "book": other.book}
+    )
+    proposal = hypothesis.model_copy(
+        update={"source_claim": [*hypothesis.source_claim, second_claim]}
+    )
+
+    def research(*, tools: Sequence[ToolSpec], **kwargs: Any) -> HypothesisSpec:
+        _retrieve_idea(tools)
+        return proposal
+
+    offline.script()
+    offline.clients["researcher"].complete_structured.side_effect = research
+    state = offline.run({**INITIAL, "exploration_mode": "cross_synthesis"})
+    assert state["terminal_status"] == (
+        NodeStatus.ABANDONED if diversity == "none" else NodeStatus.ACCEPTED
+    )
+    assert state["seed_evaluated_delta"] == int(diversity != "none")
+    assert _role_order(offline) == (
+        ["researcher", "researcher"] if diversity == "none" else ["researcher", "critic", "coder"]
+    )
+
+
+@pytest.mark.parametrize("use_idea_rag", [False, True])
+def test_original_seed_does_not_need_retrieval(offline: OfflineSeed, use_idea_rag: bool) -> None:
+    offline.ctx.config.evolution.use_idea_rag = use_idea_rag
+    offline.ctx.config.evolution.use_remediation_rag = False
+    offline.ctx.services.search_alpha_ideas = Mock(side_effect=AssertionError("unexpected search"))
+    proposal = _hypothesis().model_copy(
+        update={"derivation_type": DerivationType.FIRST_PRINCIPLES, "source_claim": []}
+    )
+    offline.script()
+    offline.clients["researcher"].complete_structured.side_effect = [proposal]
+
+    mode = "first_principles" if use_idea_rag else "single_source"
+    assert (
+        offline.run({**INITIAL, "exploration_mode": mode})["terminal_status"] == NodeStatus.ACCEPTED
+    )
 
 
 @pytest.mark.parametrize("exhausted", [False, True])

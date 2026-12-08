@@ -30,6 +30,7 @@ from bookalpha.rag.retriever import HybridRetriever
 from bookalpha.sandbox import runner
 from bookalpha.schemas import (
     AgentDecision,
+    ChapterContext,
     ChapterCoverage,
     CreativeExtension,
     CriticDecision,
@@ -42,6 +43,7 @@ from bookalpha.schemas import (
     NodePayload,
     NodeStatus,
     RejectReasonCategory,
+    RetrievalResult,
     RevisionExtension,
     RevisionPlan,
     RunManifest,
@@ -75,6 +77,21 @@ def _claim(index: int) -> SourceClaim:
         chapter=chunk.chapter,
         page=chunk.page,
         summary=chunk.mechanism_summary,
+    )
+
+
+def _second_idea_context() -> ChapterContext:
+    source = rag.get_chapter_context("idea-1")
+    chunk = source.center_chunk.model_copy(
+        update={
+            "chunk_id": "idea-2",
+            "book": "Other Synthetic Notes",
+            "citation": "Other Synthetic Notes, p. 1",
+            "factor_family": FactorFamily.MOMENTUM,
+        }
+    )
+    return source.model_copy(
+        update={"chunk_id": chunk.chunk_id, "book": chunk.book, "center_chunk": chunk}
     )
 
 
@@ -189,6 +206,30 @@ def _publish_offline_index(config: ExperimentConfig, version: str) -> IndexLayou
 
 @pytest.fixture
 def offline(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> OfflineRun:
+    context = _second_idea_context()
+
+    def search_ideas(*args, **kwargs) -> list[RetrievalResult]:
+        results = rag.search_alpha_ideas(*args, **kwargs)
+        return [
+            *results,
+            *[
+                card.model_copy(
+                    update={
+                        "chunk_id": context.chunk_id,
+                        "book": context.book,
+                        "citation": context.center_chunk.citation,
+                        "factor_family": context.center_chunk.factor_family,
+                    }
+                )
+                for card in results
+            ],
+        ]
+
+    def lookup(chunk_id: str, **kwargs) -> ChapterContext:
+        if chunk_id == context.chunk_id:
+            return context
+        return rag.get_chapter_context(chunk_id, **kwargs)
+
     def client_factory(
         config: LLMConfig, *, role: str, on_usage: llm.UsageCallback | None = None
     ) -> llm.RoleLLMClient:
@@ -201,6 +242,24 @@ def offline(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> OfflineRun:
                     assert tool.name == "search_alpha_ideas"
                     tool.handler(arguments)
             reply = next(run.replies[role])
+            if role == "researcher" and isinstance(reply, HypothesisSpec):
+                mode = json.JSONDecoder().raw_decode(cast(str, kwargs["user_prompt"]))[0][
+                    "exploration_mode"
+                ]
+                if mode == "cross_synthesis":
+                    second = SourceClaim(
+                        chunk_id=context.chunk_id,
+                        book=context.book,
+                        page=context.page,
+                        chapter=context.chapter,
+                        summary=context.center_chunk.mechanism_summary,
+                    )
+                    reply = reply.model_copy(
+                        update={
+                            "derivation_type": DerivationType.CROSS_SYNTHESIS,
+                            "source_claim": [*reply.source_claim, second],
+                        }
+                    )
             assert on_usage is not None
             retries = (
                 getattr(config.roles, role).max_retries
@@ -257,9 +316,9 @@ def offline(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> OfflineRun:
         alpha_loader=Mock(wraps=market.load_alpha158),
         labeler=Mock(wraps=market.load_forward_returns),
         sandbox=Mock(wraps=factors.execute_factor_in_sandbox),
-        idea_search=Mock(wraps=rag.search_alpha_ideas),
+        idea_search=Mock(wraps=search_ideas),
         remediation_search=Mock(wraps=rag.search_remediation),
-        chapter_lookup=Mock(wraps=rag.get_chapter_context),
+        chapter_lookup=Mock(wraps=lookup),
         client_factory=Mock(side_effect=client_factory),
         evaluator_factory=Mock(side_effect=ScriptedEvaluator),
     )
@@ -472,7 +531,8 @@ def test_no_evolution_ends_each_seed_after_one_evaluation(offline: OfflineRun) -
     assert [abandoned.seed_id, accepted.seed_id] == [format_seed_id(1), format_seed_id(2)]
     assert abandoned.iteration == accepted.iteration == 0
     assert [abandoned.diagnosis, accepted.diagnosis] == offline.reports
-    assert offline.chapter_lookup.call_count == 2
+    assert [len(node.source_claim) for node in (abandoned, accepted)] == [1, 2]
+    assert offline.chapter_lookup.call_count == 3
 
 
 def test_budget_counts_only_evaluated_nodes(offline: OfflineRun) -> None:
@@ -640,7 +700,7 @@ def test_callbacks_and_manifests_follow_durable_artifacts(
         coverage = memory.load_chapter_coverage(run_dir)
         assert coverage is not None
         assert sum(entry.explored_count for entry in coverage.entries) == sum(
-            node.iteration == 0 for node in nodes
+            len({(claim.book, claim.chapter) for claim in node.source_claim}) for node in nodes
         )
         checkpoints.append(manifest)
         return memory.save_manifest(run_dir, manifest)

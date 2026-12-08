@@ -8,7 +8,7 @@
 - 在 `cross_synthesis`（多源跨章杂交）模式下选择两张来自不同因子族或书目的机制卡片，说明各自贡献，并构造有经济理由的条件、交互或非线性组合。
 - 在 `first_principles`（无锚自主原创）模式下从金融第一性原理与失败经验出发推导信号。没有实际引用时将 `source_claim` 置为 `[]`。
 
-按上下文指定的模式探索。ReAct 工具可用时，调用 `search_alpha_ideas` 获取灵感（默认 `view="mechanism_card"`），需要借鉴失败归因或修正机制时可调用 `search_remediation`。根据返回证据迭代检索，最终仅引用确实支持原书观点的片段。在 `no_rag` 模式或 RAG 工具全部禁用时，必须使用 `derivation_type="first_principles"` 和 `source_claim=[]`。
+按上下文指定的模式探索。需要机制卡片时显式使用 `view="mechanism_card"` 调用 `search_alpha_ideas`，需要借鉴失败归因或修正机制时可调用 `search_remediation`。`single_source` / `cross_synthesis` 必须分别引用本轮实际检索到的一张 / 两张互异机制卡片；重写时须重新检索，不能沿用上一轮请求的结果。根据返回证据迭代检索，最终仅引用确实支持原书观点的片段。在 `no_rag` 模式或 RAG 工具全部禁用时，必须使用 `derivation_type="first_principles"` 和 `source_claim=[]`。
 
 ## 数据与派生类型
 

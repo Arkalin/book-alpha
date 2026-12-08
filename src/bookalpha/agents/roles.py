@@ -5,7 +5,7 @@ from __future__ import annotations
 import ast
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from bookalpha.schemas import (
@@ -16,6 +16,7 @@ from bookalpha.schemas import (
     HypothesisSpec,
     RejectReasonCategory,
     RevisionPlan,
+    Transferability,
 )
 from bookalpha.utils.llm import ToolSpec
 
@@ -55,6 +56,7 @@ def _build_rag_tools(
     use_remediation_rag: bool,
     chunk_library_map: dict[str, LibraryType] | None,
     rag_citations: list[str] | None,
+    mechanism_cards: dict[str, RetrievalResult] | None = None,
 ) -> list[ToolSpec]:
     defaults = services.retrieval
     view = defaults.default_view if defaults else "mechanism_card"
@@ -69,6 +71,8 @@ def _build_rag_tools(
                 citation = item.citation or item.chunk_id
                 if citation not in rag_citations:
                     rag_citations.append(citation)
+            if mechanism_cards is not None and item.is_card and item.view == "mechanism_card":
+                mechanism_cards[item.chunk_id] = item
         return results
 
     def search_ideas(args: dict[str, Any]) -> list[RetrievalResult]:
@@ -141,6 +145,7 @@ def build_researcher_tools(
     *,
     chunk_library_map: dict[str, LibraryType] | None = None,
     rag_citations: list[str] | None = None,
+    mechanism_cards: dict[str, RetrievalResult] | None = None,
 ) -> list[ToolSpec]:
     if not config.use_idea_rag:
         return []
@@ -150,6 +155,7 @@ def build_researcher_tools(
         use_remediation_rag=config.use_remediation_rag,
         chunk_library_map=chunk_library_map,
         rag_citations=rag_citations,
+        mechanism_cards=mechanism_cards,
     )
 
 
@@ -197,6 +203,7 @@ def run_researcher(
     prior_critic_feedback: Sequence[CriticReview] = (),
     chunk_library_map: dict[str, LibraryType] | None = None,
     rag_citations: list[str] | None = None,
+    mechanism_cards: dict[str, RetrievalResult] | None = None,
 ) -> HypothesisSpec:
     mask_symptoms = not config.use_6d_diagnosis
     selected = select_relevant_experiences(experiences, mask_symptoms=mask_symptoms)
@@ -219,7 +226,11 @@ def run_researcher(
         user_prompt=user_prompt,
         response_model=HypothesisSpec,
         tools=build_researcher_tools(
-            config, services, chunk_library_map=chunk_library_map, rag_citations=rag_citations
+            config,
+            services,
+            chunk_library_map=chunk_library_map,
+            rag_citations=rag_citations,
+            mechanism_cards=mechanism_cards,
         ),
     )
     if not config.use_idea_rag:
@@ -227,6 +238,45 @@ def run_researcher(
             update={"derivation_type": DerivationType.FIRST_PRINCIPLES, "source_claim": []}
         )
     return proposal
+
+
+def review_seed_evidence(
+    proposal: HypothesisSpec,
+    exploration_mode: ExplorationMode,
+    mechanism_cards: Mapping[str, RetrievalResult],
+) -> CriticReview | None:
+    """Check sourced seed quotas without calling retrieval or the Critic model again."""
+    if exploration_mode == "first_principles":
+        return None
+    single = exploration_mode == "single_source"
+    count = 1 if single else 2
+    ids = {claim.chunk_id for claim in proposal.source_claim}
+    if len(proposal.source_claim) != count or len(ids) != count:
+        reason = f"Cite exactly {count} distinct mechanism card(s)."
+    elif missing := ids.difference(mechanism_cards):
+        reason = "Retrieve cited mechanism cards in this attempt: " + ", ".join(sorted(missing))
+    elif single:
+        if mechanism_cards[next(iter(ids))].transferability in (
+            Transferability.DIRECT,
+            Transferability.PROXYABLE,
+        ):
+            return None
+        reason = "The single source must be a direct or proxyable mechanism card."
+    else:
+        cards = [mechanism_cards[chunk_id] for chunk_id in ids]
+        if (
+            len({card.book for card in cards}) == 2
+            or len({card.factor_family for card in cards}) == 2
+        ):
+            return None
+        reason = "Cite two mechanism cards from different books or factor families."
+    return CriticReview(
+        decision=CriticDecision.REJECT,
+        reject_reason_category=RejectReasonCategory.LOGIC_FLAW,
+        grounding_feedback=f"Seed exploration quota {exploration_mode!r} was not met. {reason}",
+        extension_feedback="The proposal did not reach the model-based review.",
+        actionable_suggestions=[reason],
+    )
 
 
 def _format_chapter_context(chunk_id: str, context: ChapterContext) -> str:

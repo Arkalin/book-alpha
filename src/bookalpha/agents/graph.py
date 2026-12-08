@@ -49,7 +49,7 @@ from .memory import (
     update_chapter_coverage,
 )
 from .prompts import snapshot_prompts
-from .roles import run_coder, run_critic, run_diagnostician, run_researcher
+from .roles import review_seed_evidence, run_coder, run_critic, run_diagnostician, run_researcher
 from .services import EvolutionServices, default_evolution_services
 from .state import (
     EventCallback,
@@ -66,7 +66,13 @@ if TYPE_CHECKING:
     import pandas as pd
 
     from bookalpha.config import ExperimentConfig
-    from bookalpha.schemas import CriticReview, DiagnosisReport, EventRecord, SandboxReport
+    from bookalpha.schemas import (
+        CriticReview,
+        DiagnosisReport,
+        EventRecord,
+        RetrievalResult,
+        SandboxReport,
+    )
 
 
 def _load_runtime_context(
@@ -432,6 +438,7 @@ def build_evolution_graph(
             seed_index=seed_index, iteration=0, critic_attempt=state.get("critic_attempt", 0)
         )
         citations: list[str] = []
+        mechanism_cards: dict[str, RetrievalResult] = {}
         hypothesis = run_researcher(
             client=ctx.get_llm_client("researcher"),
             config=evolution,
@@ -444,6 +451,7 @@ def build_evolution_graph(
             prior_critic_feedback=state.get("critic_feedback_history", []),
             chunk_library_map=ctx.chunk_library_map,
             rag_citations=citations,
+            mechanism_cards=mechanism_cards,
         )
         return {
             "seed_index": seed_index,
@@ -459,6 +467,11 @@ def build_evolution_graph(
             "candidate_signal_accepted": False,
             "active_node_id": node_id,
             "rag_citations": _citations(citations, hypothesis),
+            "seed_evidence_review": (
+                review_seed_evidence(hypothesis, mode, mechanism_cards)
+                if evolution.use_idea_rag
+                else None
+            ),
             "critic_review": None,
             "last_event_id": run.emit(
                 "hypothesis",
@@ -474,14 +487,16 @@ def build_evolution_graph(
         ctx = run.ctx
         node_id = state.get("active_node_id")
         assert node_id is not None
-        review = run_critic(
-            client=ctx.get_llm_client("critic"),
-            config=evolution,
-            services=ctx.services,
-            proposal=_proposal(state),
-            parent_code=run.parent_code(),
-            chunk_library_map=ctx.chunk_library_map,
-        )
+        review = state.get("seed_evidence_review") if state.get("iteration", 0) == 0 else None
+        if review is None:
+            review = run_critic(
+                client=ctx.get_llm_client("critic"),
+                config=evolution,
+                services=ctx.services,
+                proposal=_proposal(state),
+                parent_code=run.parent_code(),
+                chunk_library_map=ctx.chunk_library_map,
+            )
         if review.decision == CriticDecision.APPROVE:
             return {
                 "critic_review": review,

@@ -245,6 +245,7 @@ class SeedGraphState(TypedDict, total=False):
     factor_family: FactorFamily | None
     hypothesis: HypothesisSpec | None
     revision_plan: RevisionPlan | None
+    seed_evidence_review: CriticReview | None
     critic_review: CriticReview | None
     critic_feedback_history: list[CriticReview]
     code: str | None
