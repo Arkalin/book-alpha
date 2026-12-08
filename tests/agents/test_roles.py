@@ -318,11 +318,13 @@ def _chapter_context(chunk: ChunkMetadata, **kwargs: list[ChunkMetadata]) -> Cha
     )
 
 
+@pytest.mark.parametrize("ablation", ["full", "no_diagnosis", "no_evolution"])
 def test_critic_prefetches_each_claim_before_single_tool_free_review(
     client: Mock,
     hypothesis: HypothesisSpec,
     review: CriticReview,
     sample_chunk_metadata: ChunkMetadata,
+    ablation: str,
 ) -> None:
     center = sample_chunk_metadata
     previous = center.model_copy(
@@ -368,7 +370,7 @@ def test_critic_prefetches_each_claim_before_single_tool_free_review(
     client.complete_structured.side_effect = complete
     result = run_critic(
         client=client,
-        config=_config(),
+        config=_config(ablation),
         services=services,
         proposal=proposal,
         chunk_library_map=libraries,
@@ -437,17 +439,9 @@ def test_critic_propagates_unimplemented_lookup(client: Mock, hypothesis: Hypoth
 def test_critic_skips_grounding_and_reviews_revision_against_parent(
     client: Mock, revision: RevisionPlan, review: CriticReview, ablation: str, skip_reason: str
 ) -> None:
-    lookup = Mock()
-    proposal = revision.model_copy(
-        update={
-            "source_claim": [],
-            "derivation_type": (
-                DerivationType.FIRST_PRINCIPLES
-                if ablation == "full"
-                else DerivationType.STRUCTURAL_TWIST
-            ),
-        }
-    )
+    lookup = Mock(return_value=None)
+    first_principles = {"source_claim": [], "derivation_type": DerivationType.FIRST_PRINCIPLES}
+    proposal = revision.model_copy(update=first_principles) if ablation == "full" else revision
     client.complete_structured.return_value = review.model_copy(
         update={"reject_reason_category": RejectReasonCategory.NONE}
     )
@@ -465,6 +459,10 @@ def test_critic_skips_grounding_and_reviews_revision_against_parent(
     prompt = kwargs["user_prompt"]
     assert f"Layer 1 skipped ({skip_reason})" in prompt
     assert "Layer 2 only" in prompt
+    proposal_view = json.JSONDecoder().raw_decode(prompt.split("\n", 1)[1])[0]
+    assert proposal_view == revision.model_dump(mode="json") | first_principles
+    assert revision.source_claim
+    assert revision.derivation_type == DerivationType.STRUCTURAL_TWIST
     assert FACTOR_CODE in prompt
     assert result.reject_reason_category == RejectReasonCategory.LOGIC_FLAW
 
@@ -474,13 +472,39 @@ def test_critic_skips_grounding_and_reviews_revision_against_parent(
     [
         f"  {FACTOR_CODE}\n\n",
         f"Here it is:\n```python\n{FACTOR_CODE}\n```\n",
+        f"```py\n{FACTOR_CODE}\n```",
         f"```\n{FACTOR_CODE}\n```",
         f"```python\nimport pandas as pd\n```\n```\n{FACTOR_CODE}\n```",
+        f"```python\n# def compute_factor(df)\n```\n```python\n{FACTOR_CODE}\n```",
+        f"```python\ndef compute_factor(df):\n    return (\n```\n```python\n{FACTOR_CODE}\n```",
         f'```json\n{{"signature": "def compute_factor(df)"}}\n```\n```Python\n{FACTOR_CODE}\n```',
     ],
 )
 def test_extract_factor_code(text: str) -> None:
     assert extract_factor_code(text) == FACTOR_CODE
+
+
+def test_extract_factor_code_keeps_inline_backticks_in_docstrings() -> None:
+    code = 'def compute_factor(df):\n    """Example: ```df[\'vwap\']```"""\n    return df["vwap"]'
+    assert extract_factor_code(f"```python\n{code}\n```") == code
+
+
+def test_extract_factor_code_keeps_syntax_errors_for_sandbox_feedback() -> None:
+    code = "def compute_factor(df):\n    return ("
+    assert extract_factor_code(f"```python\n{code}\n```") == code
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "# def compute_factor(df)",
+        '"""Example:\ndef compute_factor(df):\n    return df\n"""',
+        "def helper():\n    def compute_factor(df):\n        return df",
+    ],
+)
+def test_extract_factor_code_rejects_code_without_module_entry_point(code: str) -> None:
+    with pytest.raises(ValueError, match="compute_factor"):
+        extract_factor_code(f"```python\n{code}\n```")
 
 
 def test_coder_sends_sandbox_feedback_and_retries_format(
@@ -594,6 +618,33 @@ def test_diagnostician_full_view_binds_tools_by_config(
         assert result.source_claim == revision.source_claim
 
 
+def test_diagnostician_masked_prompt_preserves_revision_schema(
+    client: Mock, revision: RevisionPlan, sample_evolution_node: EvolutionNode
+) -> None:
+    client.complete_structured.return_value = revision
+    run_diagnostician(
+        client=client,
+        config=_config("no_diagnosis"),
+        services=EvolutionServices(),
+        current_node=sample_evolution_node,
+        best_node=sample_evolution_node,
+    )
+    system_prompt = client.complete_structured.call_args.kwargs["system_prompt"]
+    extension_instruction = next(
+        (line for line in system_prompt.splitlines() if "`creative_extension`" in line), ""
+    )
+    for field in ("RevisionExtension", "target_symptoms", "structural_changes", "formula_latex"):
+        assert f"`{field}`" in extension_instruction
+    assert "`[]`" in extension_instruction
+    for hidden in (
+        "`DecaySymptom`",
+        "`decay_symptoms`",
+        "`search_remediation`",
+        "`search_alpha_ideas`",
+    ):
+        assert hidden not in system_prompt
+
+
 def test_diagnostician_masks_every_node_and_keeps_revert_context(
     client: Mock,
     revision: RevisionPlan,
@@ -661,7 +712,6 @@ def test_diagnostician_masks_every_node_and_keeps_revert_context(
         "valid": {"ic": 0.018, "rank_ic": 0.022, "rank_icir": 0.23, "net_sharpe": 0.42},
         "fitness_score": diagnosis.fitness.total_score,
         "gate_passed": False,
-        "signal_sign": -1,
     }
     assert context["current_node"]["diagnosis"] == expected_view
     assert context["best_node"]["diagnosis"] == expected_view

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import re
 from collections.abc import Sequence
@@ -41,8 +42,10 @@ if TYPE_CHECKING:
     from .state import ExplorationMode
 
 
-_CODE_FENCE = re.compile(r"```([^\r\n`]*)\r?\n(.*?)```", re.DOTALL)
-_COMPUTE_FACTOR = re.compile(r"\bdef\s+compute_factor\s*\(")
+_CODE_FENCE = re.compile(
+    r"^[ \t]*```([^\r\n`]*)\r?\n(.*?)^[ \t]*```[ \t]*\r?$", re.DOTALL | re.MULTILINE
+)
+_COMPUTE_FACTOR = re.compile(r"^\s*def\s+compute_factor\s*\(", re.MULTILINE)
 
 
 def _build_rag_tools(
@@ -241,11 +244,15 @@ def run_critic(
     chunk_library_map: dict[str, LibraryType] | None = None,
 ) -> CriticReview:
     no_rag = not config.use_idea_rag and not config.use_remediation_rag
+    if no_rag:
+        proposal = proposal.model_copy(
+            update={"derivation_type": DerivationType.FIRST_PRINCIPLES, "source_claim": []}
+        )
     parts = [f"Proposal ({type(proposal).__name__})\n{proposal.model_dump_json(indent=2)}"]
     if isinstance(proposal, RevisionPlan) and parent_code is not None:
         parts.append(f"Parent code\n{parent_code}")
-    if not proposal.source_claim and (
-        proposal.derivation_type == DerivationType.FIRST_PRINCIPLES or no_rag
+    if no_rag or (
+        not proposal.source_claim and proposal.derivation_type == DerivationType.FIRST_PRINCIPLES
     ):
         reason = "no_rag" if no_rag else "first_principles"
         parts.append(f"Layer 1 skipped ({reason}). Perform Layer 2 only.")
@@ -291,13 +298,26 @@ def extract_factor_code(raw_text: str) -> str:
     """Extract Python source and require the sandbox entry point."""
     fences = list(_CODE_FENCE.finditer(raw_text))
     candidates = (
-        [match[2] for match in fences if match[1].strip().lower() in {"", "python"}]
+        [match[2] for match in fences if match[1].strip().lower() in {"", "python", "py"}]
         if fences
         else [raw_text]
     )
-    for code in candidates:
-        if _COMPUTE_FACTOR.search(code):
-            return code.strip()
+    fallback = None
+    for candidate in candidates:
+        code = candidate.strip()
+        try:
+            module = ast.parse(code)
+        except SyntaxError:
+            if fallback is None and _COMPUTE_FACTOR.search(code):
+                fallback = code
+            continue
+        if any(
+            isinstance(node, ast.FunctionDef) and node.name == "compute_factor"
+            for node in module.body
+        ):
+            return code
+    if fallback is not None:
+        return fallback
     raise ValueError("Expected Python code defining compute_factor(df).")
 
 
@@ -368,7 +388,6 @@ def format_diagnosis_for_diagnostician(
         "valid": _coarse_split(diagnosis.valid),
         "fitness_score": diagnosis.fitness.total_score,
         "gate_passed": diagnosis.gate.passed,
-        "signal_sign": diagnosis.signal_sign,
     }
 
 
@@ -441,11 +460,10 @@ def run_diagnostician(
 
     system_prompt = get_role_prompt("diagnostician")
     if not use_6d:
-        # The masked role only needs the template's coarse-diagnosis instructions.
         system_prompt = "\n".join(
-            line
+            line.replace("有证据支持的 `DecaySymptom` 值数组", "必须填 `[]`")
             for line in system_prompt.splitlines()
-            if "`decay_symptoms`" not in line and "`DecaySymptom`" not in line
+            if not line.startswith(("- 完整模式下，", "完整诊断中可引用的 `DecaySymptom`"))
         )
     plan = client.complete_structured(
         system_prompt=system_prompt,
