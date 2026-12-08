@@ -553,7 +553,7 @@ def test_revision_critic_retries_at_same_iteration_and_reset_feedback(offline: O
     ("error", "degraded"),
     [(LLMInvocationError("diagnostician offline"), False), (KeyboardInterrupt(), True)],
 )
-def test_diagnostician_exception_checkpoints_pending_evaluation(
+def test_diagnostician_exception_keeps_durable_evaluation(
     offline: OfflineSeed, error: BaseException, degraded: bool
 ) -> None:
     count = 2 if degraded else 1
@@ -676,7 +676,34 @@ def test_failing_gate_abandons_with_a_single_evaluation(offline: OfflineSeed, li
         "coder",
         *(["diagnostician"] if plans else []),
     ]
-    assert _decision_statuses(offline.events) == [NodeStatus.ABANDONED]
+    assert _decision_statuses(offline.events) == [
+        *([NodeStatus.REFINED] if plans else []),
+        NodeStatus.ABANDONED,
+    ]
+    offline.assert_artifacts()
+
+
+def test_diagnostician_abandons_reverted_node_without_duplicating_its_lesson(
+    offline: OfflineSeed,
+) -> None:
+    offline.script(
+        code=(factors.SPREAD, factors.SCALED),
+        reviews=(CriticDecision.APPROVE, CriticDecision.APPROVE, CriticDecision.REJECT),
+        plans=(_plan(), _plan(), _plan(AgentDecision.ABANDON)),
+    )
+    offline.evaluations((0.05, False, 1), (0.01, False, 1))
+
+    state = offline.run()
+
+    _, reverted, rejected = offline.ctx.nodes
+    assert reverted.status == NodeStatus.REVERTED and reverted.action == AgentDecision.ABANDON
+    assert rejected.status == NodeStatus.REJECTED
+    assert state["terminal_status"] == NodeStatus.ABANDONED
+    assert state["seed_evaluated_delta"] == offline.ctx.evaluated == 2
+    assert len({node.node_id for node in offline.ctx.nodes}) == 3
+    (entry,) = offline.ctx.experiences
+    assert entry.node_id == reverted.node_id and entry.outcome == NodeStatus.REVERTED
+    assert _decision_statuses(offline.events)[-1] == NodeStatus.ABANDONED
     offline.assert_artifacts()
 
 

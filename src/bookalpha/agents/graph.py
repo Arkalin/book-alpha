@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import fcntl
+import hashlib
+import os
+import re
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from itertools import chain
+from itertools import chain, groupby
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, gettempdir
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from bookalpha.config import load_experiment_config, save_config_snapshot
@@ -118,6 +123,47 @@ def _fitness(node: EvolutionNode) -> float:
     return node.diagnosis.fitness.total_score
 
 
+def _closes_seed(node: EvolutionNode) -> bool:
+    return node.action == AgentDecision.ABANDON or node.status in (
+        NodeStatus.ACCEPTED,
+        NodeStatus.ABANDONED,
+    )
+
+
+def _replace_persisted_node(run_dir: Path, replacement: EvolutionNode) -> None:
+    nodes = load_evolution_tree(run_dir)
+    if not any(node.node_id == replacement.node_id for node in nodes):
+        raise ValueError(f"Cannot update missing evolution node {replacement.node_id!r}")
+    path: Path | None = None
+    try:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=run_dir, delete=False) as stream:
+            path = Path(stream.name)
+            for node in nodes:
+                record = replacement if node.node_id == replacement.node_id else node
+                stream.write(record.model_dump_json() + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        path.replace(run_dir / "evolution_tree.jsonl")
+    finally:
+        if path is not None:
+            path.unlink(missing_ok=True)
+
+
+def _record_node_coverage(ctx: RuntimeContext, node: EvolutionNode) -> None:
+    assert ctx.coverage is not None
+    chapters = aggregate_chapter_coverage(
+        ctx.exp_id, [node], chunk_library_map=ctx.chunk_library_map
+    )
+    for chapter in chapters.entries:
+        record_chapter_coverage(
+            ctx.coverage,
+            library_type=chapter.library_type,
+            book=chapter.book,
+            chapter=chapter.chapter,
+            accepted=node.status == NodeStatus.ACCEPTED,
+        )
+
+
 @dataclass
 class _SeedRun:
     state: SeedGraphState
@@ -129,12 +175,21 @@ class _SeedRun:
     def seed_id(self) -> str:
         return self.state.get("seed_id", format_seed_id(_seed_index(self.state)))
 
-    def emit(self, stage: str, role: str, node_id: str, payload: NodeStatus | GatePayload) -> str:
+    def emit(
+        self,
+        stage: str,
+        role: str,
+        node_id: str,
+        payload: NodeStatus | GatePayload,
+        *,
+        message: str = "",
+    ) -> str:
         event = self.ctx.emit_event(
             stage=stage,
             role=role,
             seed_id=self.seed_id,
             node_id=node_id,
+            message=message,
             payload=(
                 NodePayload(status=payload, evaluated=self.ctx.evaluated)
                 if isinstance(payload, NodeStatus)
@@ -222,25 +277,15 @@ class _SeedRun:
         if accepted_signal is not None:
             self.ctx.pool_factors[node.node_id] = accepted_signal
 
-        # Share the same chapter keys and deduplication as resume's coverage aggregation.
-        coverage = self.ctx.coverage
-        assert coverage is not None
-        chapters = aggregate_chapter_coverage(
-            self.ctx.exp_id, [node], chunk_library_map=self.ctx.chunk_library_map
-        )
-        for chapter in chapters.entries:
-            record_chapter_coverage(
-                coverage,
-                library_type=chapter.library_type,
-                book=chapter.book,
-                chapter=chapter.chapter,
-                accepted=node.status == NodeStatus.ACCEPTED,
-            )
+        _record_node_coverage(self.ctx, node)
         if self.persist:
-            update_chapter_coverage(self.ctx.run_dir, coverage)
+            assert self.ctx.coverage is not None
+            update_chapter_coverage(self.ctx.run_dir, self.ctx.coverage)
         return {"seed_nodes": [*history, node], "last_persisted_node_id": node.node_id}
 
     def record_experience(self, node: EvolutionNode, *, lesson: str | None = None) -> None:
+        if any(entry.node_id == node.node_id for entry in self.ctx.experiences):
+            return
         diagnosis = node.diagnosis
         assert diagnosis is not None
         base = self.find_node(node.base_node_id)
@@ -249,6 +294,14 @@ class _SeedRun:
         family = self.state.get("factor_family") or (
             hypothesis.factor_family if hypothesis is not None else FactorFamily.STRUCTURE
         )
+        if not lesson:
+            if self.ctx.config.evolution.use_6d_diagnosis:
+                lesson = diagnosis.summary or " ".join(diagnosis.gate.reasons)
+            else:
+                lesson = (
+                    f"outcome={node.status.value}; valid_rank_ic={diagnosis.valid.rank_ic:.4f}; "
+                    f"valid_rank_icir={diagnosis.valid.rank_icir:.4f}; fitness={_fitness(node):.4f}"
+                )
         entry = ExperienceEntry(
             entry_id=f"lesson-{node.node_id}",
             exp_id=self.ctx.exp_id,
@@ -259,7 +312,7 @@ class _SeedRun:
             derivation_type=node.derivation_type,
             delta_fitness=_fitness(node) - (_fitness(base) if base is not None else 0.0),
             outcome=node.status,
-            lesson=lesson or diagnosis.summary or " ".join(diagnosis.gate.reasons),
+            lesson=lesson,
             created_at=datetime.now(UTC),
         )
         if self.persist:
@@ -270,15 +323,31 @@ class _SeedRun:
         self,
         node: EvolutionNode,
         *,
-        role: str,
-        lesson: str | None = None,
         accepted_signal: pd.Series | None = None,
     ) -> SeedGraphState:
         update = self.persist_node(node, accepted_signal=accepted_signal)
-        if node.action != AgentDecision.REFINE or node.iteration > 0:
-            self.record_experience(node, lesson=lesson)
-        update["last_event_id"] = self.emit("decision", role, node.node_id, node.status)
+        if node.action != AgentDecision.REFINE:
+            self.record_experience(node)
+        update["last_event_id"] = self.emit("decision", "diagnostics", node.node_id, node.status)
         return update
+
+    def abandon_evaluation(self, node: EvolutionNode, *, lesson: str) -> SeedGraphState:
+        status = NodeStatus.REVERTED if node.status == NodeStatus.REVERTED else NodeStatus.ABANDONED
+        abandoned = node.model_copy(update={"action": AgentDecision.ABANDON, "status": status})
+        history = self.history()
+        if self.persist:
+            _replace_persisted_node(self.ctx.run_dir, abandoned)
+        self.ctx.nodes[:] = [
+            abandoned if item.node_id == node.node_id else item for item in self.ctx.nodes
+        ]
+        self.record_experience(abandoned, lesson=lesson)
+        return {
+            "seed_nodes": [abandoned if item.node_id == node.node_id else item for item in history],
+            "terminal_status": NodeStatus.ABANDONED,
+            "last_event_id": self.emit(
+                "decision", "diagnostician", node.node_id, NodeStatus.ABANDONED
+            ),
+        }
 
 
 def build_evolution_graph(
@@ -300,7 +369,6 @@ def build_evolution_graph(
     end = cast(Literal["__end__"], END)
     standalone_contexts: dict[tuple[str, Path], RuntimeContext] = {}
     sandbox_signals: dict[tuple[int, str], pd.Series] = {}
-    pending_nodes: dict[tuple[int, str], EvolutionNode] = {}
 
     def bind(state: SeedGraphState, config: RunnableConfig) -> _SeedRun:
         options = config.get("configurable", {})
@@ -367,7 +435,13 @@ def build_evolution_graph(
             "active_node_id": node_id,
             "rag_citations": _citations(citations, hypothesis),
             "critic_review": None,
-            "last_event_id": run.emit("hypothesis", "researcher", node_id, NodeStatus.PENDING),
+            "last_event_id": run.emit(
+                "hypothesis",
+                "researcher",
+                node_id,
+                NodeStatus.PENDING,
+                message=f"factor_family={hypothesis.factor_family.value}",
+            ),
         }
 
     def critic(state: SeedGraphState, config: RunnableConfig) -> SeedGraphState:
@@ -524,13 +598,9 @@ def build_evolution_graph(
             update["best_node_id"] = node_id
             update["best_fitness"] = fitness
             update["best_code"] = node.code
-        if action == AgentDecision.REFINE:
-            pending_nodes[id(ctx), node_id] = node
-        else:
-            accepted_signal = (signal * report.signal_sign).rename(node_id) if gate.passed else None
-            update.update(
-                run.finalize_evaluation(node, role="diagnostics", accepted_signal=accepted_signal)
-            )
+        accepted_signal = (signal * report.signal_sign).rename(node_id) if gate.passed else None
+        update.update(run.finalize_evaluation(node, accepted_signal=accepted_signal))
+        if action != AgentDecision.REFINE:
             update["terminal_status"] = status
         return update
 
@@ -539,11 +609,8 @@ def build_evolution_graph(
         ctx = run.ctx
         current_id = state.get("current_node_id")
         resuming = state.get("resume_mid_seed", False)
-        pending = None
-        if current_id is not None and not resuming:
-            pending = pending_nodes.pop((id(ctx), current_id), None)
         history = run.history()
-        current = pending or run.find_node(current_id)
+        current = run.find_node(current_id)
         if current is None or current.diagnosis is None:
             current = next((node for node in reversed(history) if node.diagnosis is not None), None)
             if current is None:
@@ -556,56 +623,36 @@ def build_evolution_graph(
                 key=lambda node: (_fitness(node), node.iteration),
             )
         reverted = current.node_id != best.node_id or current.status == NodeStatus.REVERTED
-        next_iteration = (
-            current.iteration + 1 if pending is not None or resuming else state["iteration"]
-        )
+        next_iteration = current.iteration + 1
         # A resume can also carry attempts already spent on the next iteration.
-        retrying = pending is None and state.get("iteration") == next_iteration
+        retrying = state.get("iteration") == next_iteration
         critic_attempt = state.get("critic_attempt", 0) if retrying else 0
         feedback = state.get("critic_feedback_history", []) if retrying else []
         citations: list[str] = []
-        try:
-            plan = run_diagnostician(
-                client=ctx.get_llm_client("diagnostician"),
-                config=evolution,
-                services=ctx.services,
-                current_node=current,
-                best_node=best,
-                factor_family=state.get("factor_family"),
-                seed_history=history,
-                experiences=ctx.experiences,
-                prior_critic_feedback=feedback,
-                reverted=reverted,
-                chunk_library_map=ctx.chunk_library_map,
-                rag_citations=citations,
-            )
-        except BaseException:
-            if pending is not None:
-                # The outer driver's checkpoint can use ctx.nodes[-1] even without graph output.
-                run.finalize_evaluation(pending, role="diagnostician")
-            raise
+        plan = run_diagnostician(
+            client=ctx.get_llm_client("diagnostician"),
+            config=evolution,
+            services=ctx.services,
+            current_node=current,
+            best_node=best,
+            factor_family=state.get("factor_family"),
+            seed_history=history,
+            experiences=ctx.experiences,
+            prior_critic_feedback=feedback,
+            reverted=reverted,
+            chunk_library_map=ctx.chunk_library_map,
+            rag_citations=citations,
+        )
 
         update: SeedGraphState = {
             "resume_mid_seed": False,
             "seed_evaluated_delta": state.get("seed_evaluated_delta", 0),
             "candidate_signal_accepted": False,
         }
-        if pending is not None:
-            if plan.decision == AgentDecision.ABANDON:
-                pending.action, pending.status = AgentDecision.ABANDON, NodeStatus.ABANDONED
-            update.update(
-                run.finalize_evaluation(
-                    pending, role="diagnostician", lesson=plan.attribution_summary
-                )
-            )
         if plan.decision == AgentDecision.ABANDON:
-            update["terminal_status"] = NodeStatus.ABANDONED
-            if pending is None:
-                # Record closure even though the evaluated node has already been saved.
-                update["last_event_id"] = run.emit(
-                    "decision", "diagnostician", current.node_id, NodeStatus.ABANDONED
-                )
-            return update
+            return {**update, **run.abandon_evaluation(current, lesson=plan.attribution_summary)}
+        if current.iteration > 0:
+            run.record_experience(current, lesson=plan.attribution_summary)
 
         coder_attempt = state.get("coder_attempt", 0) if resuming else 0
         node_id = format_node_id(
@@ -675,16 +722,11 @@ def _infer_resume_node_id(
     """Return the latest durable evaluation of the last seed if it can still refine."""
     if not nodes or evaluated >= budget:
         return None
-    last = nodes[-1]
-    if last.status in (NodeStatus.ACCEPTED, NodeStatus.ABANDONED):
+    seed_nodes = [node for node in nodes if node.seed_id == nodes[-1].seed_id]
+    if any(_closes_seed(node) for node in seed_nodes):
         return None
     latest_evaluated = next(
-        (
-            node
-            for node in reversed(nodes)
-            if node.seed_id == last.seed_id and node.diagnosis is not None
-        ),
-        None,
+        (node for node in reversed(seed_nodes) if node.diagnosis is not None), None
     )
     if (
         latest_evaluated is not None
@@ -756,6 +798,8 @@ def _load_resume_metadata(
     manifest = load_manifest(run_dir)
     if manifest.exp_id != exp_id:
         raise ValueError(f"Manifest exp_id {manifest.exp_id!r} does not match {exp_id!r}")
+    if manifest.is_mock:
+        raise ValueError("Cannot resume a mock run with the production evolution driver.")
     snapshot = load_experiment_config(snapshot_path)
     for field, current, saved in (
         ("ablation_name", config.evolution.ablation_name, snapshot.evolution.ablation_name),
@@ -819,6 +863,49 @@ def _rebuild_accepted_pool(ctx: RuntimeContext) -> None:
         ctx.pool_factors[node.node_id] = (signal * node.diagnosis.signal_sign).rename(node.node_id)
 
 
+def _reconcile_completed_progress(ctx: RuntimeContext, events: Sequence[EventRecord]) -> None:
+    assert ctx.coverage is not None
+    coverage_updated_at = ctx.coverage.updated_at
+    decisions = {
+        event.node_id: event.payload.status
+        for event in events
+        if event.stage == "decision" and isinstance(event.payload, NodePayload)
+    }
+    for node in ctx.nodes:
+        if node.created_at is not None and (
+            coverage_updated_at is None or node.created_at > coverage_updated_at
+        ):
+            _record_node_coverage(ctx, node)
+        status = NodeStatus.ABANDONED if node.action == AgentDecision.ABANDON else node.status
+        saved = decisions.get(node.node_id)
+        if saved is None or (status == NodeStatus.ABANDONED and saved != status):
+            ctx.emit_event(
+                stage="decision",
+                role="diagnostics",
+                seed_id=node.seed_id,
+                node_id=node.node_id,
+                payload=NodePayload(status=status, evaluated=ctx.evaluated),
+                message="Recovered decision from the evolution tree.",
+            )
+
+
+def _resume_factor_family(
+    ctx: RuntimeContext, seed_id: str, seed_node_ids: set[str], events: Sequence[EventRecord]
+) -> FactorFamily | None:
+    families = {f"factor_family={family.value}": family for family in FactorFamily}
+    for event in reversed(events):
+        if event.seed_id == seed_id and event.stage == "hypothesis" and event.message in families:
+            return families[event.message]
+    return next(
+        (
+            entry.factor_family
+            for entry in reversed(ctx.experiences)
+            if entry.node_id in seed_node_ids
+        ),
+        None,
+    )
+
+
 def _resume_seed_state(
     ctx: RuntimeContext, manifest: RunManifest, events: Sequence[EventRecord]
 ) -> SeedGraphState | None:
@@ -832,16 +919,10 @@ def _resume_seed_state(
     if cursor is None or not ctx.nodes:
         return None
     seed_nodes = [node for node in ctx.nodes if node.seed_id == ctx.nodes[-1].seed_id]
-    cursor_index = next((i for i, node in enumerate(seed_nodes) if node.node_id == cursor), None)
-    if cursor_index is None:
+    if any(_closes_seed(node) for node in seed_nodes):
         return None
-    checkpoint = seed_nodes[cursor_index]
-    if checkpoint.status not in (NodeStatus.REFINED, NodeStatus.REVERTED):
-        return None
-    if any(
-        node.status in (NodeStatus.ACCEPTED, NodeStatus.ABANDONED)
-        for node in seed_nodes[cursor_index + 1 :]
-    ):
+    checkpoint = next((node for node in seed_nodes if node.node_id == cursor), None)
+    if checkpoint is None or checkpoint.status not in (NodeStatus.REFINED, NodeStatus.REVERTED):
         return None
 
     evaluated_nodes = [node for node in seed_nodes if node.diagnosis is not None]
@@ -863,35 +944,39 @@ def _resume_seed_state(
     ):
         return None
     best = max(evaluated_nodes, key=lambda node: (_fitness(node), node.iteration))
+    seed_index = parse_seed_index(current.seed_id) or 1
     iteration = current.iteration + 1
+    attempt_pattern = re.compile(rf"s{seed_index:03d}_i{iteration}_c(\d+)_r\d+")
     critic_feedback: list[CriticReview] = []
     sandbox_feedback: list[SandboxReport] = []
+    critic_attempt = 0
     for node in seed_nodes:
         if node.iteration != iteration:
             continue
+        match = attempt_pattern.fullmatch(node.node_id)
+        persisted_attempt = int(match[1]) if match else 0
         if node.status == NodeStatus.REJECTED and node.critic_review is not None:
             critic_feedback.append(node.critic_review)
             sandbox_feedback.clear()
+            critic_attempt = max(critic_attempt, persisted_attempt + 1)
         elif node.status == NodeStatus.SANDBOX_FAILED and node.sandbox_report is not None:
             sandbox_feedback.append(node.sandbox_report)
+            critic_attempt = max(critic_attempt, persisted_attempt)
     if len(sandbox_feedback) > evolution.max_coder_retries:
         return None
 
     seed_node_ids = {node.node_id for node in seed_nodes}
-    family = next(
-        (
-            entry.factor_family
-            for entry in reversed(ctx.experiences)
-            if entry.node_id in seed_node_ids
-        ),
-        None,
-    )
+    for event in events:
+        if event.seed_id != current.seed_id or event.node_id in seed_node_ids:
+            continue
+        if match := attempt_pattern.fullmatch(event.node_id or ""):
+            critic_attempt = max(critic_attempt, int(match[1]) + 1)
     return {
         "resume_mid_seed": True,
-        "seed_index": parse_seed_index(current.seed_id) or 1,
+        "seed_index": seed_index,
         "seed_id": current.seed_id,
         "iteration": iteration,
-        "critic_attempt": len(critic_feedback),
+        "critic_attempt": max(len(critic_feedback), critic_attempt),
         "critic_feedback_history": critic_feedback,
         "coder_attempt": len(sandbox_feedback),
         "sandbox_feedback_history": sandbox_feedback,
@@ -899,11 +984,44 @@ def _resume_seed_state(
         "best_node_id": best.node_id,
         "best_fitness": _fitness(best),
         "best_code": best.code,
-        "factor_family": family,
+        "factor_family": _resume_factor_family(ctx, current.seed_id, seed_node_ids, events),
         "seed_nodes": seed_nodes,
         "seed_evaluated_delta": 0,
         "candidate_signal_accepted": False,
     }
+
+
+def _trailing_empty_seeds(nodes: Sequence[EvolutionNode], *, max_coder_retries: int) -> int:
+    count = 0
+    for _, group in groupby(reversed(nodes), key=lambda node: node.seed_id):
+        seed_nodes = list(group)
+        if any(node.diagnosis is not None for node in seed_nodes):
+            break
+        last = seed_nodes[0]
+        coder_attempt = re.search(r"_r(\d+)$", last.node_id)
+        exhausted_sandbox = (
+            last.status == NodeStatus.SANDBOX_FAILED
+            and coder_attempt is not None
+            and int(coder_attempt[1]) >= max_coder_retries
+        )
+        if _closes_seed(last) or exhausted_sandbox:
+            count += 1
+    return count
+
+
+@contextmanager
+def _run_writer_lock(run_dir: Path, exp_id: str) -> Iterator[None]:
+    digest = hashlib.sha256(str(run_dir.resolve()).encode("utf-8")).hexdigest()[:16]
+    lock_path = Path(gettempdir()) / f"bookalpha-run-{digest}.lock"
+    # Keep the same inode available for future lock attempts. Closing releases the lock.
+    with lock_path.open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError(
+                f"Run {exp_id!r} is already locked by another active evolution process."
+            ) from None
+        yield
 
 
 def _run_evolution_loop(
@@ -921,11 +1039,31 @@ def _run_evolution_loop(
         or Path(exp_id).name != exp_id
     ):
         raise ValueError("exp_id must be a single directory name")
-    evolution = config.evolution
-    budget = evolution.budget
-    if budget <= 0:
+    if config.evolution.budget <= 0:
         raise ValueError("Evolution budget must be positive")
     run_dir = Path(config.base.paths.runs_dir) / exp_id
+    with _run_writer_lock(run_dir, exp_id):
+        return _run_locked_evolution_loop(
+            config,
+            run_dir=run_dir,
+            exp_id=exp_id,
+            resume=resume,
+            services=services,
+            on_event=on_event,
+        )
+
+
+def _run_locked_evolution_loop(
+    config: ExperimentConfig,
+    *,
+    run_dir: Path,
+    exp_id: str,
+    resume: bool,
+    services: EvolutionServices | None,
+    on_event: EventCallback | None,
+) -> Path:
+    evolution = config.evolution
+    budget = evolution.budget
     manifest, snapshot = None, None
     if resume:
         manifest, snapshot = _load_resume_metadata(config, run_dir, exp_id)
@@ -939,13 +1077,20 @@ def _run_evolution_loop(
         config, resolved_services, exp_id=exp_id, run_dir=run_dir, on_event=on_event
     )
     initial_state: SeedGraphState | None = None
+    consecutive_non_evaluated = 0
     if manifest is None:
         run_dir.mkdir(parents=True, exist_ok=False)
     else:
         events = _restore_run_progress(ctx, manifest)
-        if ctx.evaluated < budget:
-            _rebuild_accepted_pool(ctx)
+        _rebuild_accepted_pool(ctx)
+        if ctx.evaluated >= budget:
+            _reconcile_completed_progress(ctx, events)
+        else:
             initial_state = _resume_seed_state(ctx, manifest, events)
+        if manifest.status == "paused":
+            consecutive_non_evaluated = _trailing_empty_seeds(
+                ctx.nodes, max_coder_retries=evolution.max_coder_retries
+            )
     snapshot_path = run_dir / "config_snapshot.yaml"
     if snapshot is None:
         save_config_snapshot(config, snapshot_path)
@@ -969,13 +1114,12 @@ def _run_evolution_loop(
         resume_from_node_id=initial_state.get("current_node_id") if initial_state else None,
     )
 
-    consecutive_non_evaluated = 0
     last_event_id = start.event_id
     try:
         graph = build_evolution_graph(
             config, services=resolved_services, on_event=on_event, context=ctx
         )
-        while ctx.evaluated < budget:
+        while ctx.evaluated < budget and consecutive_non_evaluated < 5:
             if initial_state is None:
                 initial_state = {
                     "seed_index": seed_index,
@@ -1003,7 +1147,7 @@ def _run_evolution_loop(
                 initial_state,
                 config={"configurable": {"runtime_context": ctx, "persist_artifacts": True}},
             )
-            if result.get("seed_evaluated_delta", 0) > 0:
+            if result.get("seed_evaluated_delta", 0) > 0 or initial_state.get("resume_mid_seed"):
                 consecutive_non_evaluated = 0
             else:
                 consecutive_non_evaluated += 1
@@ -1011,8 +1155,6 @@ def _run_evolution_loop(
             last_event_id = result.get("last_event_id") or last_event_id
             _save_run_summaries(ctx)
             _save_run_manifest(ctx, status="running", last_event_id=last_event_id)
-            if consecutive_non_evaluated >= 5 and ctx.evaluated < budget:
-                break
             seed_index = _seed_index(initial_state) + 1
             initial_state = None
     except (KeyboardInterrupt, Exception) as error:

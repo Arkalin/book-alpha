@@ -29,6 +29,7 @@ from bookalpha.rag import tools
 from bookalpha.sandbox import runner
 from bookalpha.schemas import (
     AgentDecision,
+    ChapterCoverage,
     CreativeExtension,
     CriticDecision,
     CriticReview,
@@ -742,6 +743,17 @@ def test_resume_refined_node_rebuilds_signed_pool_and_continues_usage(
     assert usage.total_retries == prior_usage.total_retries
     experiences = memory.load_experience_memory(run_dir)
     assert experiences[:-1] == prior_experiences and experiences[-1].node_id == accepted.node_id
+    assert experiences[-1].factor_family == FactorFamily.REVERSAL
+    assert any(
+        event.stage == "hypothesis"
+        and event.seed_id == refined.seed_id
+        and event.message == "factor_family=reversal"
+        for event in prior_events
+    )
+    prompt, _ = json.JSONDecoder().raw_decode(
+        offline.role_calls("diagnostician").call_args.kwargs["user_prompt"]
+    )
+    assert prompt["factor_family"] == FactorFamily.REVERSAL.value
 
 
 @pytest.mark.parametrize("cursor", ["recorded", "missing", "stale"])
@@ -913,7 +925,9 @@ def test_resume_does_not_repeat_an_abandoned_revision_after_another_pause(
     graph.run_evolution_loop(config, exp_id=EXP_ID, resume=True)
 
     old, new = memory.load_evolution_tree(run_dir)
-    assert old == refined and new.seed_id == format_seed_id(2)
+    assert old.node_id == refined.node_id and old.diagnosis == refined.diagnosis
+    assert old.status == NodeStatus.ABANDONED and old.action == AgentDecision.ABANDON
+    assert new.seed_id == format_seed_id(2)
     assert offline.role_calls("diagnostician").call_count == 2
 
 
@@ -1054,7 +1068,8 @@ def test_resume_reconciles_budget_with_nodes_durable_ahead_of_manifest(offline: 
 
     assert graph.run_evolution_loop(config, exp_id=EXP_ID, resume=True) == run_dir
 
-    offline.sandbox.assert_not_called()
+    assert offline.sandbox.call_count == 2
+    assert all(call.kwargs["parent_code"] is None for call in offline.sandbox.call_args_list)
     saved = memory.load_manifest(run_dir)
     events = memory.load_events(run_dir)
     assert events[:-1] == prior_events
@@ -1096,3 +1111,227 @@ def test_resume_recovers_event_sequence_and_missing_summaries(
         coverage.entries
         == memory.aggregate_chapter_coverage(EXP_ID, memory.load_evolution_tree(run_dir)).entries
     )
+
+
+@pytest.mark.parametrize("code", [factors.SPREAD, factors.SCALED], ids=["abandon", "accept"])
+def test_no_diagnosis_auto_lesson_only_contains_coarse_metrics(
+    offline: OfflineRun, code: str
+) -> None:
+    offline.script(codes=[code])
+    run_dir = graph.run_evolution_loop(offline.config("no_diagnosis", budget=1), exp_id=EXP_ID)
+
+    (node,) = memory.load_evolution_tree(run_dir)
+    (entry,) = memory.load_experience_memory(run_dir)
+    assert node.diagnosis is not None and node.fitness_score is not None
+    assert entry.lesson == (
+        f"outcome={node.status.value}; valid_rank_ic={node.diagnosis.valid.rank_ic:.4f}; "
+        f"valid_rank_icir={node.diagnosis.valid.rank_icir:.4f}; fitness={node.fitness_score:.4f}"
+    )
+
+
+def test_resume_rejects_mock_run_before_loading_or_writing(offline: OfflineRun) -> None:
+    config = offline.config(budget=1)
+    offline.script(codes=[factors.SCALED])
+    run_dir = graph.run_evolution_loop(config, exp_id=EXP_ID)
+    manifest = memory.load_manifest(run_dir)
+    manifest.is_mock = True
+    memory.save_manifest(run_dir, manifest)
+    before = _saved_artifacts(run_dir)
+    offline.market_loader.reset_mock()
+
+    with pytest.raises(ValueError, match="Cannot resume a mock run"):
+        graph.run_evolution_loop(config, exp_id=EXP_ID, resume=True)
+
+    assert _saved_artifacts(run_dir) == before
+    offline.market_loader.assert_not_called()
+
+
+@pytest.mark.parametrize("resume", [False, True], ids=["fresh", "resume"])
+def test_active_run_rejects_overlapping_writer(offline: OfflineRun, resume: bool) -> None:
+    config = offline.config(budget=1)
+    offline.script(codes=[factors.SCALED])
+
+    def overlap_at_start(event: EventRecord) -> None:
+        if event.stage == "start":
+            before = _saved_artifacts(offline.run_dir)
+            with pytest.raises(RuntimeError, match="already locked by another active evolution"):
+                graph.run_evolution_loop(config, exp_id=EXP_ID, resume=resume)
+            assert _saved_artifacts(offline.run_dir) == before
+
+    graph._run_evolution_loop(config, exp_id=EXP_ID, on_event=overlap_at_start)
+
+    offline.market_loader.assert_called_once()
+    assert graph.run_evolution_loop(config, exp_id=EXP_ID, resume=True) == offline.run_dir
+
+
+def test_hard_exit_during_diagnostician_leaves_node_and_decision_ready_for_resume(
+    offline: OfflineRun, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class HardExit(BaseException):
+        pass
+
+    config = offline.config(budget=2)
+    offline.script(codes=[factors.SPREAD])
+    run_dir = offline.run_dir
+
+    def exit_at_diagnostician(**kwargs: object) -> RevisionPlan:
+        (refined,) = memory.load_evolution_tree(run_dir)
+        assert refined.status == NodeStatus.REFINED and refined.action == AgentDecision.REFINE
+        decision = memory.load_events(run_dir)[-1]
+        assert decision.stage == "decision" and decision.node_id == refined.node_id
+        assert decision.payload == NodePayload(status=NodeStatus.REFINED, evaluated=1)
+        raise HardExit
+
+    with monkeypatch.context() as patch:
+        patch.setattr(graph, "run_diagnostician", exit_at_diagnostician)
+        with pytest.raises(HardExit):
+            graph.run_evolution_loop(config, exp_id=EXP_ID)
+
+    (refined,) = memory.load_evolution_tree(run_dir)
+    manifest = memory.load_manifest(run_dir)
+    assert manifest.status == "running" and manifest.evaluated == 0
+    prior_events = memory.load_events(run_dir)
+    offline.script(codes=[factors.SCALED], revisions=[_revision()])
+
+    graph.run_evolution_loop(config, exp_id=EXP_ID, resume=True)
+
+    prior, accepted = memory.load_evolution_tree(run_dir)
+    assert prior == refined and accepted.parent_id == refined.node_id
+    assert accepted.node_id != refined.node_id and accepted.status == NodeStatus.ACCEPTED
+    _resumed_events(run_dir, prior_events, before=1, budget=2)
+
+
+def test_resume_reserves_streamed_revision_plan_node_id(offline: OfflineRun) -> None:
+    config = offline.config(budget=2)
+    offline.script(codes=[factors.SPREAD], revisions=[_revision()])
+
+    def pause_at_plan(event: EventRecord) -> None:
+        if event.stage == "revision_plan":
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        graph._run_evolution_loop(config, exp_id=EXP_ID, on_event=pause_at_plan)
+
+    prior = memory.load_events(offline.run_dir)
+    (first_plan,) = (event for event in prior if event.stage == "revision_plan")
+    assert first_plan.node_id == format_node_id(seed_index=1, iteration=1)
+    offline.script(codes=[factors.SCALED], revisions=[_revision()])
+
+    graph.run_evolution_loop(config, exp_id=EXP_ID, resume=True)
+
+    resumed = _resumed_events(offline.run_dir, prior, before=1, budget=2)
+    (replacement,) = (event for event in resumed if event.stage == "revision_plan")
+    _, new_node = memory.load_evolution_tree(offline.run_dir)
+    assert (
+        replacement.node_id
+        == new_node.node_id
+        == format_node_id(seed_index=1, iteration=1, critic_attempt=1)
+    )
+
+
+def test_resume_at_budget_rejects_failed_pool_rebuild(offline: OfflineRun) -> None:
+    config = offline.config(budget=1)
+    offline.script(codes=[factors.SCALED])
+    run_dir = graph.run_evolution_loop(config, exp_id=EXP_ID)
+    manifest = memory.load_manifest(run_dir)
+    manifest.status = "paused"
+    memory.save_manifest(run_dir, manifest)
+    offline.sandbox.return_value = (
+        None,
+        SandboxReport(passed=False, runtime_seconds=0.0, error_message="cannot restore pool"),
+    )
+    before = _saved_artifacts(run_dir)
+
+    with pytest.raises(
+        RuntimeError, match="Failed to rebuild accepted pool factor.*cannot restore"
+    ):
+        graph.run_evolution_loop(config, exp_id=EXP_ID, resume=True)
+
+    assert _saved_artifacts(run_dir) == before
+
+
+def test_resume_at_budget_recovers_missing_coverage_and_decision(
+    offline: OfflineRun, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class HardExit(BaseException):
+        pass
+
+    config = offline.config(budget=1)
+    offline.script(codes=[factors.SCALED])
+    run_dir = offline.run_dir
+
+    def exit_before_coverage(path: Path, coverage: ChapterCoverage) -> Path:
+        if coverage.entries:
+            raise HardExit
+        return memory.update_chapter_coverage(path, coverage)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(graph, "update_chapter_coverage", exit_before_coverage)
+        with pytest.raises(HardExit):
+            graph.run_evolution_loop(config, exp_id=EXP_ID)
+    (accepted,) = memory.load_evolution_tree(run_dir)
+    before = memory.load_events(run_dir)
+    assert accepted.status == NodeStatus.ACCEPTED and before[-1].stage == "diagnosing"
+    offline.sandbox.reset_mock()
+
+    graph.run_evolution_loop(config, exp_id=EXP_ID, resume=True)
+
+    offline.sandbox.assert_called_once()
+    decision, finish = memory.load_events(run_dir)[len(before) :]
+    assert decision.stage == "decision" and decision.node_id == accepted.node_id
+    assert decision.payload == NodePayload(status=NodeStatus.ACCEPTED, evaluated=1)
+    assert finish.payload == RunPayload(status="completed", budget=1, evaluated=1)
+    coverage = memory.load_chapter_coverage(run_dir)
+    assert coverage is not None
+    assert coverage.entries == memory.aggregate_chapter_coverage(EXP_ID, [accepted]).entries
+
+
+def test_resume_does_not_reopen_reverted_node_with_abandon_action(offline: OfflineRun) -> None:
+    config = offline.config(budget=3)
+    abandon = _revision().model_copy(
+        update={"decision": AgentDecision.ABANDON, "creative_extension": None}
+    )
+    offline.script(
+        codes=[factors.SPREAD, factors.SCALED],
+        revisions=[_revision(), abandon],
+        scores=[(0.11, False, 1), (0.04, False, 1)],
+    )
+    offline.replies["researcher"] = iter([_hypothesis(), KeyboardInterrupt()])
+    with pytest.raises(KeyboardInterrupt):
+        graph.run_evolution_loop(config, exp_id=EXP_ID)
+    run_dir = offline.run_dir
+    prior = memory.load_evolution_tree(run_dir)
+    assert prior[-1].status == NodeStatus.REVERTED and prior[-1].action == AgentDecision.ABANDON
+    manifest = memory.load_manifest(run_dir)
+    # A crash or stale checkpoint can point to the node before the abandonment decision.
+    manifest.resume_from_node_id = prior[-1].node_id
+    memory.save_manifest(run_dir, manifest)
+    offline.script(codes=[factors.SCALED])
+
+    graph.run_evolution_loop(config, exp_id=EXP_ID, resume=True)
+
+    nodes = memory.load_evolution_tree(run_dir)
+    assert nodes[:-1] == prior and nodes[-1].seed_id == format_seed_id(2)
+    assert offline.role_calls("diagnostician").call_count == 2
+
+
+@pytest.mark.parametrize("paused", [True, False], ids=["paused", "failed"])
+def test_resume_circuit_breaker_restores_streak_only_after_pause(
+    offline: OfflineRun, paused: bool
+) -> None:
+    config = offline.config(budget=1)
+    config.evolution.max_critic_retries = 0
+    offline.script(reviews=[CriticDecision.REJECT] * 4)
+    error = KeyboardInterrupt() if paused else llm.LLMInvocationError("outage")
+    offline.replies["researcher"] = iter([_hypothesis()] * 4 + [error])
+    with pytest.raises(type(error)):
+        graph.run_evolution_loop(config, exp_id=EXP_ID)
+
+    count = 1 if paused else 5
+    offline.script(reviews=[CriticDecision.REJECT] * count)
+    with pytest.raises(RuntimeError, match="Circuit breaker tripped"):
+        graph.run_evolution_loop(config, exp_id=EXP_ID, resume=True)
+
+    nodes = memory.load_evolution_tree(offline.run_dir)
+    assert [node.seed_id for node in nodes] == [format_seed_id(i) for i in range(1, 5 + count)]
+    assert memory.load_manifest(offline.run_dir).status == "failed"
