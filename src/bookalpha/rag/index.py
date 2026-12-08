@@ -117,8 +117,13 @@ class IndexLayout:
             return None
         data = path.read_bytes()
         manifest = json.loads(data)
-        if manifest.get("version") != version or manifest.get("release") != "strict":
-            raise ValueError("Index manifest is not for the pinned strict release")
+        if manifest.get("version") != version or manifest.get("release") not in (
+            "strict",
+            "research_audited",
+        ):
+            raise ValueError(
+                "Index manifest is not for a pinned strict or research-audited release"
+            )
         for library, archive in paths.items():
             with archive.open("rb") as stream:
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()

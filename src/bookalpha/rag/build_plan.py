@@ -127,7 +127,7 @@ class Acceptance(PlanModel):
 
 class BuildPlan(PlanModel):
     schema_version: Literal[1]
-    release: Literal["strict", "preview"]
+    release: Literal["preview", "research_audited", "strict"]
     expected_sources: list[ExpectedSource] = Field(min_length=1)
     alpha_annotation_mode: AnnotationMode
     ocr_workers: int = Field(default=1, ge=1, le=2)
@@ -141,9 +141,15 @@ class BuildPlan(PlanModel):
         if len(paths) != len(self.expected_sources):
             raise ValueError("Duplicate expected source paths")
         qa = self.acceptance
-        if self.release == "strict":
+        if self.release == "research_audited":
+            if len(paths) != 40:
+                raise ValueError("Research-audited publication requires all 40 allowlisted sources")
+            if not qa or qa.review_mode != "independent_agent_audit":
+                raise ValueError("Research-audited publication requires an independent agent audit")
+        if self.release != "preview":
+            label = "Strict" if self.release == "strict" else "Research-audited"
             if not qa or not qa.reviewed_cards or qa.min_alpha_top5 < 0.8:
-                raise ValueError("Strict publication requires an independently reviewed QA plan")
+                raise ValueError(f"{label} publication requires an independently reviewed QA plan")
             queries = qa.alpha_queries
             if (
                 len(queries) < 20
@@ -154,10 +160,10 @@ class BuildPlan(PlanModel):
                 <= {q.transferability for q in queries}
             ):
                 raise ValueError(
-                    "Strict alpha QA must cover both languages, tiers, and all families"
+                    f"{label} alpha QA must cover both languages, tiers, and all families"
                 )
             if "vision_ocr" in paths.values() and not any(q.slice == "ocr" for q in queries):
-                raise ValueError("Strict alpha QA is missing an OCR retrieval slice")
+                raise ValueError(f"{label} alpha QA is missing an OCR retrieval slice")
         if qa:
             for query in qa.alpha_queries:
                 if not set(query.want_sources) <= paths.keys():

@@ -466,3 +466,206 @@ def test_agent_ocr_review_checks_each_physical_page_not_averaged_cer(tmp_path):
     assert (
         planned_build._review(qa(), digest, alpha, reports)["ocr_sample_cer"]["scan.pdf"][6] == 0.1
     )
+
+
+@pytest.fixture
+def research_release(release, monkeypatch):
+    config, llm, plan, archive = release
+    sources = [source.model_dump() for source in plan.expected_sources]
+    root = Path(config.libraries.alpha_idea_raw_dir)
+    for i in range(39):
+        name = f"source-{i}.pdf"
+        (root / name).write_text(f"Synthetic source {i}")
+        sources.append({**sources[0], "relpath": name, "sha256": sha256_file(root / name)})
+    sources[-1].update(parser="vision_ocr", coverage_policy={"expected_units": 3})
+    scan = sources[-1]["relpath"]
+    monkeypatch.setattr(
+        planned_build,
+        "load_vision_ocr",
+        lambda *args, **kwargs: PhysicalPDF(
+            ["Past winners continue to outperform in equity markets."] * 3, {}
+        ),
+    )
+    values = {**plan.model_dump(), "expected_sources": sources}
+    preview_plan = BuildPlan.model_validate(values)
+    preview = build_dual_library_indexes(config, llm=llm, build_plan=preview_plan)
+    manifest = json.loads(preview["alpha_idea"].with_name("manifest.json").read_bytes())
+    digest = manifest["alpha_content_sha256"]
+    alpha = planned_build.verify_index(
+        preview["alpha_idea"], LibraryType.ALPHA_IDEA, llm.embedding.model
+    )
+    sample = {
+        source: chunk.chunk_id
+        for (source, _), chunk in zip(alpha.source_positions, alpha.cards, strict=True)
+    }
+    cards = [
+        {
+            "chunk_id": chunk_id,
+            "faithful": i % 2 == 0,
+            "location_correct": i != 0,
+            "no_leak": True,
+        }
+        for i, chunk_id in enumerate(sample.values())
+    ]
+    pages = [
+        {"relpath": scan, "page": i, "reference_characters": 100, "edit_distance": edits}
+        for i, edits in enumerate((0, 10, 16), 1)
+    ]
+    review = archive.parent / "review.yaml"
+    evidence = archive.parent / "evidence.yaml"
+    identity = {
+        "review_mode": "independent_agent_audit",
+        "reviewer_id": "synthetic-independent-reviewer",
+        "reviewer_model": "synthetic-local-model",
+    }
+    layout = IndexLayout(config)
+    old = "a" * 32
+    layout.pointer.write_text(old)
+    monkeypatch.setattr(planned_build, "_query_settings", lambda *args: llm)
+
+    def make_plan():
+        review.write_text(
+            yaml.safe_dump({"alpha_content_sha256": digest, "cards": cards, "ocr_pages": pages})
+        )
+        review_sha = sha256_file(review)
+        evidence.write_text(
+            yaml.safe_dump(
+                {
+                    "schema_version": 1,
+                    **identity,
+                    "alpha_content_sha256": digest,
+                    "reviewed_cards_sha256": review_sha,
+                }
+            )
+        )
+        return BuildPlan.model_validate(
+            {
+                **values,
+                "release": "research_audited",
+                "acceptance": {
+                    **identity,
+                    "query_model_config": "synthetic.yaml",
+                    "remediation_queries_sha256": "0" * 64,
+                    "reviewed_cards": str(review),
+                    "reviewed_cards_sha256": review_sha,
+                    "evidence_manifest_path": str(evidence),
+                    "evidence_manifest_sha256": sha256_file(evidence),
+                    "alpha_queries": [
+                        {
+                            "id": str(i),
+                            "query": f"synthetic {i}",
+                            "language": "en" if i % 2 else "zh",
+                            "factor_family": list(FactorFamily)[i % 8].value,
+                            "want_sources": [scan if i == 3 else "source.pdf"],
+                            "transferability": "direct" if i % 2 else "proxyable",
+                            "slice": {1: "formula", 2: "negation", 3: "ocr"}.get(i, "topic"),
+                            "want_chunk_ids": [sample["source.pdf"]] if i in {1, 2} else [],
+                        }
+                        for i in range(20)
+                    ],
+                },
+            }
+        )
+
+    def accept(config, llm, plan, qa, version, alpha, remediation, slugs):
+        assert layout.published_version() == old
+        pinned = HybridRetriever(config, llm, index_version=version)
+        planned_build._source_context(pinned, alpha, remediation)
+        if not qa_results:
+            raise ValueError("Staging did not meet alpha Top-5 acceptance")
+        return qa_results
+
+    qa_results = {"alpha_top5": 0.8}
+    monkeypatch.setattr(planned_build, "_accept", accept)
+    return config, llm, layout, old, preview, make_plan, cards, pages, qa_results
+
+
+@pytest.mark.parametrize(
+    ("failure", "message"),
+    [
+        ("no_leak", "no_leak == 100%"),
+        ("retrieval", "alpha Top-5 acceptance"),
+        ("audit_coverage", "audit coverage of every source"),
+        ("source_coverage", "Source coverage failed"),
+        ("ocr_sample_count", "OCR sample count"),
+        ("evidence_digest", "Agent evidence manifest SHA-256 mismatch"),
+    ],
+)
+def test_research_audited_rejects_hard_gate_failures(research_release, failure, message):
+    config, llm, layout, old, preview, make_plan, cards, pages, qa_results = research_release
+    if failure == "no_leak":
+        cards[0]["no_leak"] = False
+    elif failure == "retrieval":
+        qa_results.clear()
+    elif failure == "audit_coverage":
+        cards.pop()
+    elif failure == "ocr_sample_count":
+        pages.pop()
+    plan = make_plan()
+    if failure == "source_coverage":
+        plan.expected_sources[0].coverage_policy.min_searchable_cards = 100
+    elif failure == "evidence_digest":
+        Path(plan.acceptance.evidence_manifest_path).write_text("tampered evidence")
+    with pytest.raises(ValueError, match=message):
+        build_dual_library_indexes(config, llm=llm, build_plan=plan)
+    assert layout.published_version() == old
+    for path in preview.values():
+        assert list(path.parent.parent.iterdir()) == [path.parent]
+
+
+def test_research_audited_publishes_real_caveats_and_pins_both_archives(
+    research_release, monkeypatch
+):
+    config, llm, layout, old, preview, make_plan, *_ = research_release
+    plan = make_plan()
+    with pytest.raises(ValueError, match="all 40 allowlisted sources"):
+        values = plan.model_dump()
+        BuildPlan.model_validate({**values, "expected_sources": values["expected_sources"][:-1]})
+    with pytest.raises(ValueError, match="an independent agent audit"):
+        build_dual_library_indexes(
+            config, llm=llm, build_plan=plan.model_copy(update={"acceptance": None})
+        )
+    strict = BuildPlan.model_validate({**plan.model_dump(), "release": "strict"})
+    with pytest.raises(ValueError, match="faithfulness, location or redaction failed"):
+        build_dual_library_indexes(config, llm=llm, build_plan=strict)
+    assert layout.published_version() == old
+    with pytest.raises(ValueError, match="pinned strict or research-audited release"):
+        layout.release_digest(preview["alpha_idea"].parent.name)
+
+    replacements = []
+    replace = planned_build.os.replace
+
+    def observe_replace(src, dest):
+        if dest == layout.pointer:
+            assert layout.published_version() == old
+            version = src.read_text(encoding="ascii")
+            assert layout.release_digest(version)
+            replacements.append(version)
+        replace(src, dest)
+
+    monkeypatch.setattr(planned_build.os, "replace", observe_replace)
+    published = build_dual_library_indexes(config, llm=llm, build_plan=plan)
+    release_id = published["alpha_idea"].parent.name
+    assert replacements == [release_id]
+    assert layout.published_version() == release_id
+    assert layout.published() == published
+    manifest_path = published["alpha_idea"].with_name("manifest.json")
+    assert layout.release_digest(release_id) == sha256_file(manifest_path)
+    manifest = json.loads(manifest_path.read_bytes())
+    assert manifest["release"] == "research_audited"
+    assert manifest["review_mode"] == "independent_agent_audit"
+    assert manifest["human_review"] is None
+    audit = manifest["independent_agent_audit"]
+    assert audit["evidence"]["evidence_manifest_sha256"] == plan.acceptance.evidence_manifest_sha256
+    assert audit["reviewed_cards"] == 40
+    assert audit["faithful_count"] == 20
+    assert audit["faithful_fraction"] == 0.5
+    assert audit["location_correct_count"] == 39
+    assert audit["no_leak_count"] == 40
+    assert audit["ocr_cer_passed"] == 2
+    assert audit["ocr_cer_total"] == 3
+    assert audit["ocr_cer_max"] == 0.16
+    assert audit["strict_gate_met"] is False
+    assert len(audit["audit_caveats"]) == 3
+    for library, path in published.items():
+        assert manifest["archives"][library]["sha256"] == sha256_file(path)

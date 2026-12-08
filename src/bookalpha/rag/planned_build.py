@@ -293,7 +293,7 @@ def _alpha_source_records(
         "searchable_fraction": searchable_fraction,
         "checks": checks,
     }
-    if plan.release == "strict" and not all(checks.values()):
+    if plan.release != "preview" and not all(checks.values()):
         failed = ", ".join(key for key, passed in checks.items() if not passed)
         raise ValueError(f"Source coverage failed for {expected.relpath}: {failed}")
 
@@ -328,7 +328,12 @@ class _AgentEvidence(PlanModel):
 
 
 def _review(
-    qa: Acceptance, digest: str, alpha: LibraryIndex, reports: dict[str, Any]
+    qa: Acceptance,
+    digest: str,
+    alpha: LibraryIndex,
+    reports: dict[str, Any],
+    *,
+    research_audited: bool = False,
 ) -> dict[str, Any] | None:
     if not qa.reviewed_cards:
         return None
@@ -361,10 +366,19 @@ def _review(
         for index in (alpha.positions[chunk_id] for chunk_id in ids)
         if evidence is None or alpha.cards[index].transferability != "non_transferable"
     }
-    faithful = sum(row.faithful for row in review.cards) / len(ids)
-    if (
+    faithful_count = sum(row.faithful for row in review.cards)
+    location_correct_count = sum(row.location_correct for row in review.cards)
+    no_leak_count = sum(row.no_leak for row in review.cards)
+    faithful = faithful_count / len(ids)
+    if research_audited:
+        if evidence is None or reviewed_sources != reports.keys():
+            raise ValueError("Research-audited publication requires audit coverage of every source")
+        if no_leak_count != len(ids):
+            raise ValueError("Research-audited publication requires no_leak == 100%")
+    elif (
         faithful < 0.9
-        or not all(row.location_correct and row.no_leak for row in review.cards)
+        or location_correct_count != len(ids)
+        or no_leak_count != len(ids)
         or reviewed_sources != reports.keys()
     ):
         raise ValueError("Review coverage, faithfulness, location or redaction failed")
@@ -378,9 +392,10 @@ def _review(
         ):
             raise ValueError("OCR review references an unknown, duplicate or empty page")
         ocr_cer[ocr.relpath][ocr.page] = ocr.edit_distance / ocr.reference_characters
+    cer_limit = 0.1
     for source, pages in ocr_cer.items():
         minimum = 3 if evidence else min(3, reports[source]["units"])
-        if len(pages) < minimum or max(pages.values()) > 0.1:
+        if len(pages) < minimum or (not research_audited and max(pages.values()) > cer_limit):
             raise ValueError(f"OCR sample count or character error rate failed: {source}")
     result: dict[str, Any] = {
         "faithful_fraction": faithful,
@@ -392,6 +407,26 @@ def _review(
             **evidence.model_dump(mode="json"),
             "evidence_manifest_sha256": qa.evidence_manifest_sha256,
         }
+    if research_audited:
+        cer = [value for pages in ocr_cer.values() for value in pages.values()]
+        cer_passed = sum(value <= cer_limit for value in cer)
+        caveats = []
+        if faithful < 0.9:
+            caveats.append("Reviewed card faithfulness is below the strict 90% threshold.")
+        if location_correct_count != len(ids):
+            caveats.append("Some reviewed cards have incorrect source locations.")
+        if cer_passed != len(cer):
+            caveats.append("Some reviewed physical OCR pages exceed 10% character error.")
+        result.update(
+            faithful_count=faithful_count,
+            location_correct_count=location_correct_count,
+            no_leak_count=no_leak_count,
+            ocr_cer_passed=cer_passed,
+            ocr_cer_total=len(cer),
+            ocr_cer_max=max(cer, default=None),
+            strict_gate_met=not caveats,
+            audit_caveats=caveats,
+        )
     return result
 
 
@@ -524,6 +559,9 @@ def _accept(
 
 
 def build_planned_indexes(config: RAGConfig, llm: LLMConfig, plan: BuildPlan) -> dict[str, Path]:
+    if plan.release == "research_audited":
+        # Callers can mutate a BuildPlan after loading it; recheck the publication policy.
+        plan = BuildPlan.model_validate(plan.model_dump())
     layout = IndexLayout(config)
     bundle = Path(plan.remediation.bundle_dir).resolve()
     alpha_raw = Path(config.libraries.alpha_idea_raw_dir).resolve()
@@ -587,7 +625,11 @@ def build_planned_indexes(config: RAGConfig, llm: LLMConfig, plan: BuildPlan) ->
             if (qa and query)
             else None
         )
-        review = _review(qa, digest, alpha, reports) if qa else None
+        review = (
+            _review(qa, digest, alpha, reports, research_audited=plan.release == "research_audited")
+            if qa
+            else None
+        )
         review_mode = qa.review_mode if qa else "human_attestation"
         manifest = paths[_IDEA].with_name("manifest.json")
         cleanup.callback(manifest.unlink, missing_ok=True)
@@ -631,7 +673,7 @@ def build_planned_indexes(config: RAGConfig, llm: LLMConfig, plan: BuildPlan) ->
                 "acceptance_policy": qa.model_dump(mode="json") if qa else None,
             },
         )
-        if plan.release == "strict":
+        if plan.release != "preview":
             with NamedTemporaryFile(dir=layout.pointer.parent, delete=False) as pointer:
                 pending = Path(pointer.name)
                 cleanup.callback(pending.unlink, missing_ok=True)

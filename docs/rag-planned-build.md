@@ -155,8 +155,9 @@ or infer whether the underlying evidence is genuine. The release manifest
 records the selected mode and the verified evidence digest; agent audit
 results are never entered under `human_review`.
 
-Both modes require at least 90% faithful reviewed cards, no bad source
-locations or leakage, at most 10% character error on **every** sampled OCR
+For a `strict` release, both review modes require at least 90% faithful
+reviewed cards, no bad source locations or leakage, at most 10% character
+error on **every** sampled OCR
 page, alpha Top-5 of at least 80%, and unchanged remediation regression and
 isolation checks. Local rules may quarantine substantial text and can miss
 mechanisms or misclassify negation; review and adjust only using the authorized
@@ -181,6 +182,42 @@ same-pair build lock prevents concurrent publishers. After a hard kill,
 remove a stale `current-*.build-lock` only after checking that the writer is
 gone and identifying its unpublished versions. Readers pin a UUID; planned
 releases additionally bind the run to the manifest digest.
+
+## Research-audited publication
+
+Use `release: research_audited` only when the independent audit supports
+research use but does not justify a strict release. It requires the full
+40-source allowlist, each source's parse and searchable coverage gates, the
+certified remediation archive, and the same staging retrieval, isolation and
+context checks as `strict`. It requires `independent_agent_audit`, verified
+review and evidence digests bound to the exact candidate content, at least one
+reviewed searchable card per source, at least three sampled physical pages per
+OCR source, and **zero leaks among reviewed cards**. Missing evidence or any
+failed hard gate leaves the existing publication pointer unchanged.
+
+Card faithfulness below 90%, source location errors, and individual OCR pages
+above 10% CER do not block this tier. The manifest labels it
+`release: research_audited`; under `independent_agent_audit` it records
+`faithful_count`, `location_correct_count` and `no_leak_count` out of
+`reviewed_cards`, plus `ocr_cer_passed`, `ocr_cer_total`, `ocr_cer_max` (null
+if no OCR pages), and per-page CER. `strict_gate_met` is false when any of these
+strict quality thresholds is missed, and `audit_caveats` lists the reasons.
+These are sample results, not whole-library estimates. Treat cards as
+discovery aids rather than factual evidence, and check original pages or EPUB
+locators before relying on a claim, especially where OCR handles formulas,
+figures or tables.
+
+Build with the same publication config and a private reviewed plan:
+
+```sh
+python scripts/ingest_books.py --config "$PRIVATE/rag-release.yaml" \
+  --build-plan "$PRIVATE/build-plan.research-audited.yaml"
+```
+
+Both published tiers advance one shared `current-*` pointer after both archives
+and the manifest are complete. An experiment pins that UUID and verifies both
+archival digests against the manifest; a `preview` is not a valid experiment
+pin. Choosing the research tier does not change the `strict` gates.
 
 ## Online models and evidence
 
