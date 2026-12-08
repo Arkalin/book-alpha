@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from bookalpha.schemas import (
         ChapterContext,
         ChapterCoverage,
+        ChunkMetadata,
         DiagnosisReport,
         EvolutionNode,
         ExperienceEntry,
@@ -62,6 +63,7 @@ def _build_rag_tools(
     view = defaults.default_view if defaults else "mechanism_card"
     proxyable = defaults.include_proxyable if defaults else True
     top_k = defaults.top_k if defaults else 5
+    ebook_citation = " For an EPUB SourceClaim, copy page as null, not the EPUB locator number."
 
     def record(results: list[RetrievalResult]) -> list[RetrievalResult]:
         for item in results:
@@ -99,7 +101,8 @@ def _build_rag_tools(
         tools.append(
             ToolSpec(
                 name="search_alpha_ideas",
-                description="Search the alpha idea library for mechanisms or raw source chunks.",
+                description="Search the alpha idea library for mechanisms or raw source chunks."
+                + ebook_citation,
                 parameters={
                     "type": "object",
                     "properties": {
@@ -123,7 +126,8 @@ def _build_rag_tools(
         tools.append(
             ToolSpec(
                 name="search_remediation",
-                description="Search the remediation library for fixes to observed decay symptoms.",
+                description="Search the remediation library for fixes to observed decay symptoms."
+                + ebook_citation,
                 parameters={
                     "type": "object",
                     "properties": {
@@ -280,7 +284,13 @@ def review_seed_evidence(
 
 
 def _format_chapter_context(chunk_id: str, context: ChapterContext) -> str:
-    parts = [f"Citation {chunk_id} | {context.book} | {context.chapter} | page {context.page}"]
+    def position(chunk: ChunkMetadata) -> str:
+        if chunk.epub_location is not None:
+            return chunk.epub_location.label()
+        return f"page {chunk.page}" if chunk.page is not None else "no page number"
+
+    center = context.center_chunk
+    parts = [f"Citation {chunk_id} | {context.book} | {context.chapter} | {position(center)}"]
     for label, chunks in (
         ("center_chunk", [context.center_chunk]),
         ("previous_chunks", context.previous_chunks),
@@ -288,7 +298,7 @@ def _format_chapter_context(chunk_id: str, context: ChapterContext) -> str:
     ):
         for chunk in chunks:
             parts.append(
-                f"{label} | {chunk.chunk_id} | {chunk.book} | {chunk.chapter} | page {chunk.page}\n"
+                f"{label} | {chunk.chunk_id} | {chunk.book} | {chunk.chapter} | {position(chunk)}\n"
                 f"{chunk.text}"
             )
     return "\n\n".join(parts)
@@ -361,7 +371,7 @@ def run_critic(
                     return _reject_citation(
                         f"Citation {claim.chunk_id!r} has {field}={cited!r}; "
                         f"the indexed source has {indexed!r}.",
-                        "Copy the chunk ID, book, chapter, and page directly from the source.",
+                        "Copy the chunk ID, book, chapter, and page (or null) from the source.",
                     )
             if chunk_library_map is not None:
                 chunk_library_map[claim.chunk_id] = center.library_type

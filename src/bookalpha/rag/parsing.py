@@ -6,6 +6,7 @@ import json
 import re
 import subprocess
 from collections.abc import Iterator
+from itertools import islice
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -14,6 +15,7 @@ from bookalpha.config import ChunkingConfig
 PAGE = re.compile(r"^<!--\s*page\s*[:=]?\s*(\d+)\s*-->$", re.I)
 TOKEN = re.compile(r"[\u3400-\u9fff]|[a-zA-Z0-9_]+|[^\s]")
 HEADING = re.compile(r"^(#{1,6})\s+(.+)")
+PROSE = re.compile(r"[^\n]+")
 # Match display math, fences and tables before interpreting their internal lines.
 BLOCK = re.compile(
     r"^[ \t]*(?P<fence>`{3,}|~{3,})[^\n]*\n[\s\S]*?^(?P=fence)[ \t]*$"
@@ -82,6 +84,19 @@ def parse_book_pdf(source_path: str | Path, *, backend: str = "docling") -> str:
 
 
 def passages(markdown: str, config: ChunkingConfig) -> Iterator[tuple[str, int, str]]:
+    for chapter, page, _, text in _passages(markdown, config, markdown_syntax=True):
+        yield chapter, page, text
+
+
+def prose_passages(prose: str, config: ChunkingConfig) -> Iterator[tuple[int, str]]:
+    """Chunk extracted EPUB text without reinterpreting it as Markdown or page markers."""
+    for _, _, start, text in _passages(prose, config, markdown_syntax=False):
+        yield start, text
+
+
+def _passages(
+    source: str, config: ChunkingConfig, *, markdown_syntax: bool
+) -> Iterator[tuple[str, int, int, str]]:
     limit, overlap = config.target_max_tokens, config.overlap_tokens
     if not 0 <= overlap < limit or not 0 < config.target_min_tokens <= limit:
         raise ValueError("Invalid chunk token limits")
@@ -90,22 +105,23 @@ def passages(markdown: str, config: ChunkingConfig) -> Iterator[tuple[str, int, 
     pieces: list[tuple[int, int, int, int]] = []
     size = 0
 
-    def current() -> tuple[str, int, str]:
+    def current() -> tuple[str, int, int, str]:
         return (
             " / ".join(headings.values()) or "Introduction",
             pieces[0][2],
-            markdown[pieces[0][0] : pieces[-1][1]],
+            pieces[0][0],
+            source[pieces[0][0] : pieces[-1][1]],
         )
 
-    for match in BLOCK.finditer(markdown):
+    for match in (BLOCK if markdown_syntax else PROSE).finditer(source):
         block = match[0].strip()
         if not block:
             continue
-        marker = PAGE.fullmatch(block)
+        marker = PAGE.fullmatch(block) if markdown_syntax else None
         if marker:
             page = int(marker[1])
             continue
-        heading = HEADING.fullmatch(block)
+        heading = HEADING.fullmatch(block) if markdown_syntax else None
         if heading:
             if pieces:
                 yield current()
@@ -114,8 +130,7 @@ def passages(markdown: str, config: ChunkingConfig) -> Iterator[tuple[str, int, 
             headings = {k: v for k, v in headings.items() if k < depth}
             headings[depth] = heading[2]
             continue
-        tokens = list(TOKEN.finditer(block))
-        atomic = (
+        atomic = markdown_syntax and (
             block.startswith(("```", "~~~"))
             or (config.preserve_tables and ("|" in block or block.startswith("<table")))
             or (
@@ -124,10 +139,10 @@ def passages(markdown: str, config: ChunkingConfig) -> Iterator[tuple[str, int, 
             )
         )
         # Split long prose into units small enough to carry overlap across adjacent chunks.
-        stride = len(tokens) if atomic else min(limit, overlap or limit)
-        for i in range(0, len(tokens), stride):
-            part = tokens[i : i + stride]
-            paragraph_break = pieces and "\n\n" in markdown[pieces[-1][1] : match.start()]
+        tokens = TOKEN.finditer(block)
+        stride = None if atomic else min(limit, overlap or limit)
+        while part := list(islice(tokens, stride)):
+            paragraph_break = pieces and "\n\n" in source[pieces[-1][1] : match.start()]
             if pieces and (
                 size + len(part) > limit or (size >= config.target_min_tokens and paragraph_break)
             ):

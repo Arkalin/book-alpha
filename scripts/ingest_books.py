@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the dual-library RAG indexes from books and papers."""
+"""Build the dual-library RAG indexes from EPUB, PDF, or Markdown sources."""
 
 from __future__ import annotations
 

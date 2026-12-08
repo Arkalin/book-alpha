@@ -1,7 +1,8 @@
 # Run scripts/ingest_books.py --config from the repository root.
 # Set BOOKALPHA_RAG_CONFIG to the same YAML when calling the three ReAct tools.
 # Tagging, embedding and reranking use configs/llm.yaml (or BOOKALPHA_LLM_CONFIG)
-# and the provider credentials in .env. Install .[rag,parse] for PDF ingestion.
+# and the provider credentials in .env. Install .[rag] for EPUB/Markdown,
+# or .[rag,parse] for the optional Docling PDF parser.
 rag:
   parser:
     backend: "docling"

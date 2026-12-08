@@ -46,6 +46,7 @@ from bookalpha.schemas import (
     SourceClaim,
     Transferability,
 )
+from bookalpha.schemas.rag import EpubLocation
 from bookalpha.utils.llm import RoleLLMClient, ToolSpec
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -419,6 +420,37 @@ def test_critic_intercepts_unresolvable_citation(
     assert result.reject_reason_category == RejectReasonCategory.CITATION_HALLUCINATION
     assert first.chunk_id in result.grounding_feedback
     assert result.actionable_suggestions
+
+
+def test_critic_verifies_epub_chunk_without_a_print_page(
+    client: Mock,
+    hypothesis: HypothesisSpec,
+    sample_chunk_metadata: ChunkMetadata,
+    review: CriticReview,
+) -> None:
+    position = EpubLocation(
+        source_path="book.epub", member="Text/ch.xhtml", section=1, block=3, character=1
+    )
+    center = sample_chunk_metadata.model_copy(update={"page": None, "epub_location": position})
+    lookup = Mock(return_value=_chapter_context(center))
+    services = EvolutionServices(get_chapter_context=lookup)
+    result = run_critic(client=client, config=_config(), services=services, proposal=hypothesis)
+    assert result.reject_reason_category == RejectReasonCategory.CITATION_HALLUCINATION
+    client.complete_structured.assert_not_called()
+
+    claim = hypothesis.source_claim[0].model_copy(update={"page": None})
+    client.complete_structured.return_value = review.model_copy(
+        update={"decision": CriticDecision.APPROVE}
+    )
+    result = run_critic(
+        client=client,
+        config=_config(),
+        services=services,
+        proposal=hypothesis.model_copy(update={"source_claim": [claim]}),
+    )
+    assert result.decision == CriticDecision.APPROVE
+    prompt = client.complete_structured.call_args.kwargs["user_prompt"]
+    assert position.label() in prompt and "page None" not in prompt
 
 
 @pytest.mark.parametrize(

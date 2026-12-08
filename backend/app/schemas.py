@@ -127,7 +127,7 @@ class ChunkExcerptItem(BaseModel):
     chunk_id: str
     book: str
     chapter: str
-    page: int = Field(ge=1)
+    page: int | None = Field(ge=1)
     citation: str | None = None
     mechanism_summary: str
     text: str

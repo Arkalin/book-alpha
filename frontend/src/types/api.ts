@@ -88,7 +88,7 @@ export interface RunManifest {
 export interface SourceClaim {
   chunk_id: string;
   book: string;
-  page: number;
+  page: number | null;
   summary: string;
   chapter: string | null;
 }
@@ -527,7 +527,7 @@ export interface ChunkExcerptItem {
   chunk_id: string;
   book: string;
   chapter: string;
-  page: number;
+  page: number | null;
   citation: string | null;
   mechanism_summary: string;
   text: string;

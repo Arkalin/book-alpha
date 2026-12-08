@@ -132,7 +132,8 @@ def analyze_nodes(
                 else ext.structural_changes,
                 "formula": ext.formula_latex,
                 "sources": "; ".join(
-                    f"{s.book}, p. {s.page} [{s.chunk_id}]" for s in n.source_claim
+                    f"{s.book}{f', p. {s.page}' if s.page is not None else ''} [{s.chunk_id}]"
+                    for s in n.source_claim
                 )
                 or None,
                 "rag_citations": "; ".join(n.rag_citations) or None,

@@ -18,6 +18,13 @@ def _cached_index(path: Path, inode: int, mtime: int) -> LibraryIndex:
     return LibraryIndex(path)
 
 
+def _chapter_key(chunk: ChunkMetadata) -> tuple[str, str] | tuple[str, str, int]:
+    location = chunk.epub_location
+    if location is not None:
+        return location.source_path, location.member, location.section
+    return chunk.book, chunk.chapter
+
+
 class HybridRetriever:
     """Pass the resolved experiment RAG and LLM configs when injecting the three ReAct tools."""
 
@@ -143,7 +150,7 @@ class HybridRetriever:
                 if not 0 <= j < len(db.chunks):
                     break
                 other = db.chunks[j]
-                if (other.book, other.chapter) != (center.book, center.chapter):
+                if _chapter_key(other) != _chapter_key(center):
                     break
                 found.append(display(other))
             return found if step > 0 else list(reversed(found))

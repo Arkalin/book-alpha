@@ -74,7 +74,7 @@ book-alpha/
 │   └── utils/                    # LLM 路由、Token/费用统计、日志与代码 diff 工具
 ├── scripts/
 │   ├── prepare_data.py           # 下载与构建 A 股 Qlib bin 数据集
-│   ├── ingest_books.py           # 离线解析书籍 PDF 与构建双库检索索引
+│   ├── ingest_books.py           # 从 EPUB、PDF 或 Markdown 构建双库检索索引
 │   ├── run_evolution.py          # 运行单组 AutoResearch 进化（支持 --resume）
 │   ├── run_ablations.py          # 批量运行 4 组等预算消融实验
 │   ├── evaluate_test.py          # 封存 Test 集一次性评估（含 CSI500 跨池迁移）
@@ -152,7 +152,7 @@ python scripts/prepare_data.py --config configs/base.yaml --evolution-only
 ```
 
 ### 2. RAG 书籍与论文语料清单
-将自行获取的 PDF 或解析好的 Markdown 分别放入 `data/raw_books/alpha_idea/` 与 `data/raw_books/remediation/`：
+将合法获取的 EPUB、PDF 或 Markdown 分别放入 `data/raw_books/alpha_idea/` 与 `data/raw_books/remediation/`。EPUB 无需先转 Markdown，可与其他格式混用。
 
 - **因子灵感库（`alpha_idea`）**
   - Igor Tulchinsky, *Finding Alphas: A Quantitative Approach to Building Trading Strategies*
@@ -165,9 +165,12 @@ python scripts/prepare_data.py --config configs/base.yaml --evolution-only
   - Richard Grinold & Ronald Kahn, *Active Portfolio Management*
 
 ```bash
+python -m pip install -e ".[rag]"  # 含 EPUB 解析依赖；Docling PDF 解析另装 .[parse]
 # 构建双库向量 (FAISS) + 稀疏 (BM25) 索引与元数据卡片
 python scripts/ingest_books.py --config configs/rag.yaml
 ```
+
+EPUB 支持未加密 EPUB 2/3 主书脊中的 XHTML 正文，包括中文。引文使用 EPUB 文件、包内文档、文本块和字符位置，不冒充印刷页码。建库仍调用配置好的标注和嵌入服务；先用[独立目录试导入](docs/rag-ingestion.md)，避免重建现有库。
 
 > **无需密钥的研究链路验收**：装好 `.[dev,all]` 后运行 `python -m pytest tests/integration`。该测试使用合成行情和脚本化模型响应，实际经过 Qlib、LangGraph、子进程沙箱和诊断；不创建 Test provider。真实 RAG 实验另需自备合法语料、市场数据以及模型端点。
 

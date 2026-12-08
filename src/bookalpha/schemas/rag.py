@@ -9,6 +9,21 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from .common import DecaySymptom, FactorFamily, LibraryType, Transferability
 
 
+class EpubLocation(BaseModel):
+    """Start of a passage in the static text extracted from one EPUB spine member."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    source_path: str
+    member: str
+    section: int = Field(ge=1)
+    block: int = Field(ge=1)
+    character: int = Field(ge=1)
+
+    def label(self) -> str:
+        return f"EPUB {self.source_path}!/{self.member}, block {self.block}, char {self.character}"
+
+
 class ChunkMetadata(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -16,7 +31,8 @@ class ChunkMetadata(BaseModel):
     library_type: LibraryType
     book: str
     chapter: str
-    page: int = Field(ge=1)
+    page: int | None = Field(ge=1)
+    epub_location: EpubLocation | None = None
     factor_family: FactorFamily
     required_fields: list[str] = Field(default_factory=list)
     unimplementable_fields: list[str] = Field(default_factory=list)
@@ -40,7 +56,8 @@ class KnowledgeCard(BaseModel):
     library_type: LibraryType
     book: str
     chapter: str
-    page: int = Field(ge=1)
+    page: int | None = Field(ge=1)
+    epub_location: EpubLocation | None = None
     factor_family: FactorFamily
     transferability: Transferability
     required_fields: list[str] = Field(default_factory=list)
@@ -64,7 +81,8 @@ class RetrievalResult(BaseModel):
     library_type: LibraryType
     book: str
     chapter: str
-    page: int = Field(ge=1)
+    page: int | None = Field(ge=1)
+    epub_location: EpubLocation | None = None
     citation: str | None = None
     score: float
     transferability: Transferability
@@ -93,7 +111,7 @@ class ChapterContext(BaseModel):
     chunk_id: str
     book: str
     chapter: str
-    page: int = Field(ge=1)
+    page: int | None = Field(ge=1)
     center_chunk: ChunkMetadata
     previous_chunks: list[ChunkMetadata] = Field(default_factory=list)
     next_chunks: list[ChunkMetadata] = Field(default_factory=list)

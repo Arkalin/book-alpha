@@ -26,7 +26,7 @@ class SourceClaim(BaseModel):
 
     chunk_id: str
     book: str
-    page: int = Field(ge=1)
+    page: int | None = Field(ge=1, description="Copy the source page. For EPUB sources use null.")
     summary: str
     chapter: str | None = None
 

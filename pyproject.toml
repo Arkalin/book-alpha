@@ -19,7 +19,7 @@ dependencies = [
 
 [project.optional-dependencies]
 agents = ["langgraph", "langchain-core", "openai", "httpx", "tenacity"]
-rag = ["faiss-cpu", "rank-bm25", "jieba"]
+rag = ["faiss-cpu", "rank-bm25", "jieba", "lxml>=6.1,<7"]
 backtest = ["pyqlib", "lightgbm", "scikit-learn", "statsmodels", "shap"]
 backend = ["fastapi", "uvicorn[standard]", "sse-starlette"]
 parse = ["docling"]

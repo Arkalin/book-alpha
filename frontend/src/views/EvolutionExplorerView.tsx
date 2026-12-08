@@ -810,7 +810,7 @@ export function EvolutionExplorerView({
                         const verifiedChapter = excerpt?.available
                           ? excerpt.chapter ?? claim.chapter
                           : claim.chapter;
-                        const verifiedPage = excerpt?.available ? excerpt.page ?? claim.page : claim.page;
+                        const page = excerpt?.available ? excerpt.page : claim.page;
 
                         return (
                           <div
@@ -832,8 +832,8 @@ export function EvolutionExplorerView({
                                 <div className="flex flex-wrap items-center gap-1.5 font-semibold">
                                   <span>
                                     {verifiedBook}
-                                    {verifiedChapter ? ` · ${verifiedChapter}` : ""} · p.
-                                    {verifiedPage}
+                                    {verifiedChapter ? ` · ${verifiedChapter}` : ""}
+                                    {page !== null ? ` · p. ${page}` : ""}
                                   </span>
                                   {excerpt?.available ? (
                                     <span
@@ -858,7 +858,7 @@ export function EvolutionExplorerView({
                                   )}
                                 </div>
                                 <div
-                                  className="font-mono text-[10px]"
+                                  className="break-words font-mono text-[10px]"
                                   style={{ color: "var(--text-muted)" }}
                                 >
                                   chunk_id: {claim.chunk_id}
@@ -892,7 +892,7 @@ export function EvolutionExplorerView({
                                       className="mb-1 text-[10px] font-semibold uppercase tracking-wide"
                                       style={{ color: "var(--positive)" }}
                                     >
-                                      书籍原文摘录（p.{verifiedPage}，含公式）
+                                      书籍原文摘录{page !== null ? `（p. ${page}，含公式）` : ""}
                                     </div>
                                     <RichFormulaText
                                       text={excerpt.raw_text}
