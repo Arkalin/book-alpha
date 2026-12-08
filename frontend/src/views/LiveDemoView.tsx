@@ -14,6 +14,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { buildDemoStreamUrl, startDemoRun } from "../api/client";
 import { NodeStatusBadge } from "../components/StatusBadge";
 import type {
+  DemoCompletion,
   DemoRunResponse,
   EventRecord,
   GatePayload,
@@ -76,6 +77,10 @@ export function LiveDemoView({
   const [sourceExpId, setSourceExpId] = useState<string>(selectedExpId);
   const [maxIterations, setMaxIterations] = useState<number>(2);
   const [intervalMs, setIntervalMs] = useState<number>(450);
+  const replaySources = experiments.filter((exp) => exp.status === "completed");
+  const replaySourceExpId = replaySources.some((exp) => exp.exp_id === sourceExpId)
+    ? sourceExpId
+    : "";
 
   const [taskInfo, setTaskInfo] = useState<DemoRunResponse | null>(null);
   const [events, setEvents] = useState<EventRecord[]>([]);
@@ -87,16 +92,11 @@ export function LiveDemoView({
 
   const sourceRef = useRef<EventSource | null>(null);
   const pausedRef = useRef<boolean>(false);
-  const terminalOutcomeRef = useRef<"completed" | "failed" | null>(null);
-
-  useEffect(() => {
-    if (selectedExpId && !sourceExpId) {
-      setSourceExpId(selectedExpId);
-    }
-  }, [selectedExpId, sourceExpId]);
+  const requestRef = useRef(0);
 
   useEffect(() => {
     return () => {
+      requestRef.current += 1;
       sourceRef.current?.close();
     };
   }, []);
@@ -119,10 +119,11 @@ export function LiveDemoView({
   };
 
   const handleStart = async () => {
+    const request = ++requestRef.current;
     closeStream();
     pausedRef.current = false;
-    terminalOutcomeRef.current = null;
     setIsPaused(false);
+    setTaskInfo(null);
     setEvents([]);
     setBufferedEvents([]);
     setError(null);
@@ -132,51 +133,40 @@ export function LiveDemoView({
       const response = await startDemoRun({
         topic: topic.trim(),
         mode,
-        source_exp_id: sourceExpId || null,
+        source_exp_id: replaySourceExpId || null,
         max_iterations: maxIterations,
         replay_interval_ms: intervalMs,
       });
+      if (request !== requestRef.current) return;
       setTaskInfo(response);
 
+      let replaying = response.mode === "replay";
       const url = buildDemoStreamUrl(response.task_id, intervalMs);
       const es = new EventSource(url);
       sourceRef.current = es;
 
       es.onopen = () => {
-        if (terminalOutcomeRef.current === null) {
-          setConnectionState("streaming");
-        }
+        if (sourceRef.current === es) setConnectionState("streaming");
       };
 
       const handleEventMessage = (ev: MessageEvent<string>) => {
+        if (sourceRef.current !== es) return;
         try {
           const parsed = JSON.parse(ev.data) as EventRecord;
           pushOrBuffer(parsed);
 
-          if (parsed.event_type === "run_status") {
-            const runPayload = parsed.payload as RunPayload;
-            if (parsed.stage === "fallback") {
-              setTaskInfo((prev) =>
-                prev
-                  ? {
-                      ...prev,
-                      mode: "replay",
-                      fallback_reason: parsed.message || prev.fallback_reason,
-                    }
-                  : prev,
-              );
-              return;
-            }
-            if (runPayload.status === "completed") {
-              terminalOutcomeRef.current = "completed";
-              closeStream();
-              setConnectionState("completed");
-            } else if (runPayload.status === "failed") {
-              terminalOutcomeRef.current = "failed";
-              closeStream();
-              setConnectionState("error");
-              setError(parsed.message || "实时进化任务执行失败。");
-            }
+          if (parsed.stage === "fallback") {
+            replaying = true;
+            setTaskInfo((prev) =>
+              prev ? { ...prev, mode: "replay", source_exp_id: null, fallback_reason: parsed.message }
+                : prev,
+            );
+          } else if (replaying) {
+            setTaskInfo((prev) =>
+              prev && prev.source_exp_id !== parsed.exp_id
+                ? { ...prev, source_exp_id: parsed.exp_id }
+                : prev,
+            );
           }
         } catch {
           // Ignore malformed keepalive frames.
@@ -188,20 +178,24 @@ export function LiveDemoView({
       es.addEventListener("gate_evaluated", handleEventMessage as EventListener);
       es.onmessage = handleEventMessage;
 
-      es.onerror = () => {
+      es.addEventListener("demo_complete", (ev) => {
+        if (sourceRef.current !== es) return;
+        const completion = JSON.parse((ev as MessageEvent<string>).data) as DemoCompletion;
         closeStream();
-        if (terminalOutcomeRef.current === "completed") {
-          setConnectionState("completed");
-          return;
+        setConnectionState(completion.status === "completed" ? "completed" : "error");
+        if (completion.status === "failed") {
+          setError(completion.message || "进化演示未能完成。");
         }
-        if (terminalOutcomeRef.current === "failed") {
-          setConnectionState("error");
-          return;
-        }
+      });
+
+      es.onerror = () => {
+        if (sourceRef.current !== es) return;
+        closeStream();
         setConnectionState("error");
         setError("SSE 连接意外中断（未收到任务终态），请检查后端服务状态或切换离线事件回放。");
       };
     } catch (err: unknown) {
+      if (request !== requestRef.current) return;
       setError(err instanceof Error ? err.message : "启动 SSE 演示失败");
       setConnectionState("error");
     }
@@ -227,9 +221,9 @@ export function LiveDemoView({
   };
 
   const handleReset = () => {
+    requestRef.current += 1;
     closeStream();
     pausedRef.current = false;
-    terminalOutcomeRef.current = null;
     setIsPaused(false);
     setEvents([]);
     setBufferedEvents([]);
@@ -261,35 +255,42 @@ export function LiveDemoView({
     const map = new Map<
       string,
       {
+        key: string;
         nodeId: string;
         seedId: string | null;
         status: NodeStatus;
         gatePassed: boolean | null;
         gateReasons: string[];
         expId: string;
+        persisted: boolean;
       }
     >();
 
     for (const ev of events) {
       if (!ev.node_id) continue;
-      const existing = map.get(ev.node_id) ?? {
+      const key = JSON.stringify([ev.exp_id, ev.node_id]);
+      const existing = map.get(key) ?? {
+        key,
         nodeId: ev.node_id,
         seedId: ev.seed_id,
         status: "PENDING" as NodeStatus,
         gatePassed: null,
         gateReasons: [],
         expId: ev.exp_id,
+        persisted: false,
       };
       if (ev.event_type === "gate_evaluated") {
         const p = ev.payload as GatePayload;
         existing.gatePassed = p.gate.passed;
         existing.gateReasons = p.gate.reasons;
         existing.status = "DIAGNOSED";
+        existing.persisted = true;
       } else if (ev.event_type === "node_status") {
         const p = ev.payload as NodePayload;
         existing.status = p.status;
+        if (ev.stage === "decision") existing.persisted = true;
       }
-      map.set(ev.node_id, existing);
+      map.set(key, existing);
     }
     return Array.from(map.values());
   }, [events]);
@@ -356,7 +357,7 @@ export function LiveDemoView({
               回放源实验
             </label>
             <select
-              value={sourceExpId}
+              value={replaySourceExpId}
               onChange={(e) => setSourceExpId(e.target.value)}
               className="w-full rounded-lg border px-2.5 py-2 text-xs outline-none"
               style={{
@@ -365,8 +366,8 @@ export function LiveDemoView({
                 color: "var(--text-primary)",
               }}
             >
-              <option value="">自动选择最近实验</option>
-              {experiments.map((exp) => (
+              <option value="">自动选择已完成实验</option>
+              {replaySources.map((exp) => (
                 <option key={exp.exp_id} value={exp.exp_id}>
                   {exp.exp_id} {exp.is_mock ? "[MOCK]" : ""}
                 </option>
@@ -627,10 +628,11 @@ export function LiveDemoView({
               <div className="space-y-2">
                 {liveNodes.map((item) => (
                   <button
-                    key={item.nodeId}
+                    key={item.key}
                     type="button"
+                    disabled={!item.persisted}
                     onClick={() => onInspectNode(item.expId, item.nodeId)}
-                    className="w-full rounded-xl border p-3 text-left text-xs transition-colors"
+                    className="w-full rounded-xl border p-3 text-left text-xs transition-colors disabled:cursor-default"
                     style={{
                       background: "var(--bg-elevated)",
                       borderColor: "var(--border-subtle)",
@@ -644,7 +646,7 @@ export function LiveDemoView({
                       className="mt-1 flex items-center justify-between text-[11px]"
                       style={{ color: "var(--text-muted)" }}
                     >
-                      <span>seed: {item.seedId ?? "—"}</span>
+                      <span>{item.expId} · seed: {item.seedId ?? "—"}</span>
                       {item.gatePassed !== null && (
                         <span
                           className="inline-flex items-center gap-1 font-medium"

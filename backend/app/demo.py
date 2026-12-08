@@ -22,8 +22,8 @@ from bookalpha.config import load_experiment_config
 from bookalpha.schemas import EventRecord, NodePayload, RunPayload
 
 from .config import REPO_ROOT, BackendSettings
-from .schemas import DemoRunRequest, DemoRunResponse
-from .store import ExperimentNotFoundError, RunStore
+from .schemas import DemoCompletion, DemoRunRequest, DemoRunResponse
+from .store import ArtifactCorruptError, ExperimentNotFoundError, InvalidIdentifierError, RunStore
 
 _SUBPROCESS_NOT_IMPLEMENTED_EXIT_CODE = 78
 
@@ -233,7 +233,7 @@ class DemoTask:
     source_exp_id: str | None = None
     fallback_reason: str | None = None
     events: list[EventRecord] = field(default_factory=list)
-    done: bool = False
+    completion: DemoCompletion | None = None
     producer_started: bool = False
     producer_task: asyncio.Task[None] | None = None
     condition: asyncio.Condition | None = None
@@ -319,6 +319,7 @@ class DemoTaskManager:
                 source_exp_id = self._resolve_replay_source(
                     request.source_exp_id,
                     fallback_context=reason,
+                    allow_alternative=True,
                 )
                 task = DemoTask(
                     task_id=task_id,
@@ -350,16 +351,19 @@ class DemoTaskManager:
         preferred: str | None,
         *,
         fallback_context: str | None = None,
+        allow_alternative: bool = False,
     ) -> str:
         try:
-            source_exp_id = self.store.find_replayable_exp_id(preferred)
+            source_exp_id = self.store.find_replayable_exp_id(
+                preferred, allow_alternative=allow_alternative
+            )
         except ExperimentNotFoundError as exc:
             raise DemoUnavailableError(str(exc)) from exc
 
         if source_exp_id is None:
             prefix = f"{fallback_context} " if fallback_context else ""
             raise DemoUnavailableError(
-                f"{prefix}No persisted experiment with events.jsonl found in {self.store.runs_dir}."
+                f"{prefix}No completed experiment with events.jsonl found in {self.store.runs_dir}."
             )
         return source_exp_id
 
@@ -369,10 +373,23 @@ class DemoTaskManager:
             task.events.append(event)
             cond.notify_all()
 
-    async def _mark_done(self, task: DemoTask) -> None:
+    async def _mark_done(self, task: DemoTask, error: str | None) -> None:
+        final = task.events[-1] if task.events else None
+        if error is not None:
+            completion = DemoCompletion(status="failed", message=error)
+        elif final is not None and isinstance(final.payload, RunPayload):
+            if final.stage == "finish" and final.payload.status == "completed":
+                completion = DemoCompletion(status="completed", message=final.message)
+            else:
+                completion = DemoCompletion(
+                    status="failed", message=final.message or "Demo did not reach completion."
+                )
+        else:
+            completion = DemoCompletion(status="failed", message="No terminal demo event found.")
+
         cond = task.get_condition()
         async with cond:
-            task.done = True
+            task.completion = completion
             cond.notify_all()
 
     def _ensure_producer_started(self, task: DemoTask) -> None:
@@ -383,6 +400,7 @@ class DemoTaskManager:
         task.producer_task = asyncio.create_task(self._run_producer(task))
 
     async def _run_producer(self, task: DemoTask) -> None:
+        error: str | None = None
         try:
             if task.mode == "replay":
                 assert task.source_exp_id is not None
@@ -391,8 +409,13 @@ class DemoTaskManager:
                 return
 
             await self._run_live_producer(task)
+        except asyncio.CancelledError:
+            error = "The demo was cancelled."
+            raise
+        except Exception as exc:
+            error = str(exc) or "The demo could not be streamed."
         finally:
-            await self._mark_done(task)
+            await self._mark_done(task, error)
 
     async def _run_live_producer(self, task: DemoTask) -> None:
         exp_id = f"live-{task.task_id}"
@@ -401,6 +424,7 @@ class DemoTaskManager:
         last_evaluated = 0
         failure_stage: str | None = None
         failure_reason: str | None = None
+        last_event: EventRecord | None = None
 
         stream_iter = self.live_runner.stream(
             task_id=task.task_id,
@@ -424,6 +448,18 @@ class DemoTaskManager:
                 try:
                     event = await asyncio.wait_for(stream_iter.__anext__(), timeout=remaining)
                 except StopAsyncIteration:
+                    if not (
+                        last_event is not None
+                        and last_event.stage == "finish"
+                        and isinstance(last_event.payload, RunPayload)
+                        and last_event.payload.status == "completed"
+                    ):
+                        failure_stage = "error"
+                        failure_reason = (
+                            last_event.message
+                            if last_event and last_event.message
+                            else "Live worker exited without a completed run."
+                        )
                     break
                 except TimeoutError:
                     failure_stage = "timeout"
@@ -444,17 +480,7 @@ class DemoTaskManager:
                 if isinstance(event.payload, (NodePayload, RunPayload)):
                     last_evaluated = event.payload.evaluated
 
-                # In auto mode, intercept a live failure/timeout event so we can stop the runner
-                # and transition cleanly to offline replay before closing the stream.
-                if (
-                    task.requested_mode == "auto"
-                    and isinstance(event.payload, RunPayload)
-                    and event.payload.status == "failed"
-                ):
-                    failure_stage = event.stage or "error"
-                    failure_reason = event.message or "Live demo failed."
-                    break
-
+                last_event = event
                 await self._append_event(task, event)
         finally:
             # Always close the live runner generator (terminating and waiting on any subprocess)
@@ -469,8 +495,12 @@ class DemoTaskManager:
 
         if task.requested_mode == "auto":
             fallback_exp_id: str | None = None
-            with contextlib.suppress(ExperimentNotFoundError):
-                fallback_exp_id = self.store.find_replayable_exp_id(task.source_exp_id)
+            with contextlib.suppress(
+                ArtifactCorruptError, ExperimentNotFoundError, InvalidIdentifierError
+            ):
+                fallback_exp_id = self.store.find_replayable_exp_id(
+                    task.source_exp_id, allow_alternative=True, exclude=exp_id
+                )
 
             if fallback_exp_id is not None:
                 task.mode = "replay"
@@ -498,10 +528,7 @@ class DemoTaskManager:
                 )
 
                 seen_ids = {ev.event_id for ev in task.events}
-                replay_events = self.store.get_events(fallback_exp_id)
-                for offset, replay_event in enumerate(replay_events):
-                    if offset > 0 and task.replay_interval_ms > 0:
-                        await asyncio.sleep(task.replay_interval_ms / 1000.0)
+                for replay_event in self.store.get_events(fallback_exp_id):
                     emitted_event = (
                         replay_event
                         if replay_event.event_id not in seen_ids
@@ -546,7 +573,7 @@ class DemoTaskManager:
         cond = task.get_condition()
         cursor = 0
         resolved_cursor = last_event_id is None
-        emitted_count = 0
+        last_was_replay = False
 
         while True:
             async with cond:
@@ -557,7 +584,7 @@ class DemoTaskManager:
                             resolved_cursor = True
                             break
                     if not resolved_cursor:
-                        if task.done:
+                        if task.completion is not None:
                             # Unknown Last-Event-ID on a finished stream: start from beginning.
                             cursor = 0
                             resolved_cursor = True
@@ -568,17 +595,20 @@ class DemoTaskManager:
                 if cursor < len(task.events):
                     batch = task.events[cursor:]
                     cursor = len(task.events)
-                elif task.done:
+                elif (completion := task.completion) is not None:
                     break
                 else:
                     await cond.wait()
                     continue
 
             for event in batch:
-                if task.requested_mode == "replay" and emitted_count > 0 and interval_ms > 0:
+                replay = task.mode == "replay" and event.exp_id == task.source_exp_id
+                if replay and last_was_replay and interval_ms > 0:
                     await asyncio.sleep(interval_ms / 1000.0)
-                emitted_count += 1
+                last_was_replay = replay
                 yield _format_sse_frame(event)
+
+        yield {"event": "demo_complete", "data": completion.model_dump_json()}
 
 
 def _format_sse_frame(event: EventRecord) -> dict[str, str]:

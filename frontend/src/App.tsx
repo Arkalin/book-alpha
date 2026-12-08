@@ -18,7 +18,7 @@ function DashboardShell() {
   const [refreshToken, setRefreshToken] = useState(0);
   const [loadError, setLoadError] = useState<string | null>(null);
 
-  const [focusNodeId, setFocusNodeId] = useState<string | null>(null);
+  const [focusedNode, setFocusedNode] = useState<{ expId: string; nodeId: string } | null>(null);
   const [diagPrimaryId, setDiagPrimaryId] = useState<string | null>(null);
   const [diagCompareId, setDiagCompareId] = useState<string | null>(null);
 
@@ -57,11 +57,10 @@ function DashboardShell() {
   };
 
   const handleInspectNodeFromDemo = (expId: string, nodeId: string) => {
-    if (experiments.some((e) => e.exp_id === expId)) {
-      setSelectedExpId(expId);
-    }
-    setFocusNodeId(nodeId);
+    setSelectedExpId(expId);
+    setFocusedNode({ expId, nodeId });
     setActiveTab("evolution");
+    if (!experiments.some((e) => e.exp_id === expId)) void fetchInitialData();
   };
 
   return (
@@ -105,8 +104,9 @@ function DashboardShell() {
 
         {activeTab === "evolution" && (
           <EvolutionExplorerView
+            key={selectedExpId}
             expId={selectedExpId}
-            initialNodeId={focusNodeId}
+            initialNodeId={focusedNode?.expId === selectedExpId ? focusedNode.nodeId : null}
             onJumpToDiagnosis={handleJumpToDiagnosis}
             refreshToken={refreshToken}
           />

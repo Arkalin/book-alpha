@@ -112,6 +112,13 @@ class DemoRunResponse(BaseModel):
     fallback_reason: str | None = None
 
 
+class DemoCompletion(BaseModel):
+    """Terminal SSE frame, distinct from the run_status events in replayed history."""
+
+    status: Literal["completed", "failed"]
+    message: str
+
+
 class ChunkExcerptItem(BaseModel):
     """One verifiable source chunk returned from the RAG chapter context."""
 

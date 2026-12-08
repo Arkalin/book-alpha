@@ -7,6 +7,7 @@ import sys
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
 
 import httpx
 import pytest
@@ -23,12 +24,12 @@ from backend.app.demo import (  # noqa: E402
 from backend.app.demo_worker import main as run_demo_worker  # noqa: E402
 from backend.app.demo_worker import resolve_single_seed_callable  # noqa: E402
 from backend.app.main import create_app  # noqa: E402
-from backend.app.schemas import DemoRunRequest  # noqa: E402
+from backend.app.schemas import DemoCompletion, DemoRunRequest  # noqa: E402
 from backend.app.store import RunStore  # noqa: E402
 
 from bookalpha.agents import graph  # noqa: E402
 from bookalpha.config import ExperimentConfig  # noqa: E402
-from bookalpha.schemas import EventRecord, NodePayload, NodeStatus, RunPayload  # noqa: E402
+from bookalpha.schemas import EventRecord, NodePayload, NodeStatus, RunManifest, RunPayload  # noqa: E402
 
 
 def _parse_sse_frames(body: str) -> list[dict[str, str]]:
@@ -46,6 +47,15 @@ def _parse_sse_frames(body: str) -> list[dict[str, str]]:
     if current:
         frames.append(current)
     return frames
+
+
+def _split_completed(
+    frames: list[dict[str, str]], *, expected: str = "completed"
+) -> list[dict[str, str]]:
+    assert frames[-1]["event"] == "demo_complete"
+    assert DemoCompletion.model_validate_json(frames[-1]["data"]).status == expected
+    assert all(frame["event"] != "demo_complete" for frame in frames[:-1])
+    return frames[:-1]
 
 
 class _FakeLiveRunner:
@@ -134,7 +144,7 @@ def test_demo_auto_falls_back_to_replay_and_streams_valid_sse(
             assert stream.status_code == 200
             assert "text/event-stream" in stream.headers["content-type"]
 
-            frames = _parse_sse_frames(stream.text)
+            frames = _split_completed(_parse_sse_frames(stream.text))
             assert len(frames) == 7
             assert frames[0]["id"] == "event-1"
             assert frames[0]["event"] == "run_status"
@@ -148,7 +158,7 @@ def test_demo_auto_falls_back_to_replay_and_streams_valid_sse(
                 headers={"Last-Event-ID": "event-5"},
             )
             assert resumed.status_code == 200
-            resumed_frames = _parse_sse_frames(resumed.text)
+            resumed_frames = _split_completed(_parse_sse_frames(resumed.text))
             assert [frame["id"] for frame in resumed_frames] == ["event-6", "event-7"]
 
     asyncio.run(run())
@@ -180,8 +190,8 @@ def test_single_producer_concurrent_subscribers_and_post_completion_reconnect(
             )
             assert resp1.status_code == 200
             assert resp2.status_code == 200
-            frames1 = _parse_sse_frames(resp1.text)
-            frames2 = _parse_sse_frames(resp2.text)
+            frames1 = _split_completed(_parse_sse_frames(resp1.text))
+            frames2 = _split_completed(_parse_sse_frames(resp2.text))
             assert [f["id"] for f in frames1] == [f"{task_id}-1", f"{task_id}-2", f"{task_id}-3"]
             assert [f["id"] for f in frames2] == [f"{task_id}-1", f"{task_id}-2", f"{task_id}-3"]
             assert runner.start_count == 1
@@ -191,7 +201,7 @@ def test_single_producer_concurrent_subscribers_and_post_completion_reconnect(
                 f"/api/demo/stream/{task_id}",
                 headers={"Last-Event-ID": f"{task_id}-1"},
             )
-            assert [f["id"] for f in _parse_sse_frames(after_first.text)] == [
+            assert [f["id"] for f in _split_completed(_parse_sse_frames(after_first.text))] == [
                 f"{task_id}-2",
                 f"{task_id}-3",
             ]
@@ -200,7 +210,7 @@ def test_single_producer_concurrent_subscribers_and_post_completion_reconnect(
                 f"/api/demo/stream/{task_id}",
                 headers={"Last-Event-ID": f"{task_id}-3"},
             )
-            assert _parse_sse_frames(after_last.text) == []
+            assert _split_completed(_parse_sse_frames(after_last.text)) == []
             assert runner.start_count == 1
 
     asyncio.run(run())
@@ -227,7 +237,7 @@ def test_disconnect_and_reconnect_mid_stream_uses_single_producer(repo_root: Pat
         remaining = [
             frame async for frame in manager.stream_task(task_id, last_event_id=f"{task_id}-1")
         ]
-        assert [f["id"] for f in remaining] == [f"{task_id}-2", f"{task_id}-3"]
+        assert [f["id"] for f in _split_completed(remaining)] == [f"{task_id}-2", f"{task_id}-3"]
         assert runner.start_count == 1
 
     asyncio.run(run())
@@ -309,7 +319,7 @@ def test_subprocess_timeout_kills_worker_before_post_timeout_write_and_falls_bac
         assert created.mode == "live"
 
         frames = [frame async for frame in manager.stream_task(created.task_id)]
-        parsed = [EventRecord.model_validate_json(f["data"]) for f in frames]
+        parsed = [EventRecord.model_validate_json(f["data"]) for f in _split_completed(frames)]
 
         # Wait past the slow worker's sleep duration to confirm the subprocess is truly dead.
         await asyncio.sleep(0.9)
@@ -327,6 +337,103 @@ def test_subprocess_timeout_kills_worker_before_post_timeout_write_and_falls_bac
         assert task.mode == "replay"
         assert task.source_exp_id == "demo"
         assert task.fallback_reason and "timed out" in task.fallback_reason.lower()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("has_history", [False, True])
+def test_auto_fallback_uses_only_complete_history_after_live_failure(
+    tmp_path: Path, has_history: bool
+) -> None:
+    def record_statuses(
+        exp_id: str, *statuses: Literal["running", "failed", "completed"]
+    ) -> list[EventRecord]:
+        path = tmp_path / exp_id
+        path.mkdir()
+        records = [
+            EventRecord(
+                event_id=f"event-{i}",
+                exp_id=exp_id,
+                timestamp=datetime.now(UTC),
+                stage="start" if status == "running" else "finish",
+                event_type="run_status",
+                payload=RunPayload(status=status, budget=1, evaluated=int(status == "completed")),
+            )
+            for i, status in enumerate(statuses, start=1)
+        ]
+        manifest = RunManifest(
+            exp_id=exp_id,
+            ablation_name="full",
+            is_mock=False,
+            status=statuses[-1],
+            budget=1,
+            evaluated=int(statuses[-1] == "completed"),
+            last_event_id=records[-1].event_id,
+        )
+        (path / "manifest.json").write_text(manifest.model_dump_json(), encoding="utf-8")
+        (path / "events.jsonl").write_text(
+            "".join(record.model_dump_json() + "\n" for record in records), encoding="utf-8"
+        )
+        return records
+
+    class InterruptedRunner:
+        def is_available(self) -> tuple[bool, str | None]:
+            return True, None
+
+        async def stream(
+            self,
+            *,
+            task_id: str,
+            topic: str,
+            max_iterations: int,
+            runs_dir: Path,
+            timeout_seconds: float,
+        ) -> AsyncIterator[EventRecord]:
+            del topic, max_iterations, runs_dir, timeout_seconds
+            yield record_statuses(f"live-{task_id}", "running")[0]
+            raise LiveExecutionError("Provider unavailable")
+
+    record_statuses("incomplete", "running", "failed")
+    # Even a manifest marked completed is not replayable if its event log is incomplete.
+    truncated = record_statuses("truncated", "running", "completed")
+    (tmp_path / "truncated" / "events.jsonl").write_text(
+        truncated[0].model_dump_json() + "\n", encoding="utf-8"
+    )
+    if has_history:
+        record_statuses("resumed", "running", "failed", "running", "completed")
+
+    app = create_app(runs_dir=tmp_path, live_runner=InterruptedRunner())
+
+    async def run() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            response = await client.post(
+                "/api/demo/run",
+                json={
+                    "source_exp_id": "incomplete",
+                    "replay_interval_ms": 0,
+                },
+            )
+            task_id = response.json()["task_id"]
+            stream = await client.get(f"/api/demo/stream/{task_id}")
+            frames = _split_completed(
+                _parse_sse_frames(stream.text), expected="completed" if has_history else "failed"
+            )
+            events = [EventRecord.model_validate_json(frame["data"]) for frame in frames]
+            assert len({event.event_id for event in events}) == len(events)
+            if has_history:
+                assert events[1].stage == "fallback"
+                history = events[2:]
+                assert all(event.exp_id == "resumed" for event in history)
+                assert [event.payload.status for event in history] == [
+                    "running",
+                    "failed",
+                    "running",
+                    "completed",
+                ]
+            else:
+                assert [event.stage for event in events] == ["start", "error"]
+                assert all(event.exp_id == f"live-{task_id}" for event in events)
 
     asyncio.run(run())
 

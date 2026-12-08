@@ -23,6 +23,7 @@ from bookalpha.schemas import (
     NodeStatus,
     RejectReasonCategory,
     RunManifest,
+    RunPayload,
     UsageSummary,
 )
 
@@ -279,23 +280,45 @@ class RunStore:
             has_events=bool(events),
         )
 
-    def find_replayable_exp_id(self, preferred: str | None = None) -> str | None:
-        if preferred is not None:
-            events = self.get_events(preferred)
+    def find_replayable_exp_id(
+        self,
+        preferred: str | None = None,
+        *,
+        allow_alternative: bool = False,
+        exclude: str | None = None,
+    ) -> str | None:
+        def replayable(exp_id: str) -> bool:
+            if exp_id == exclude or self.get_manifest(exp_id).status != "completed":
+                return False
+            events = self.get_events(exp_id)
             if not events:
-                return None
-            return preferred
+                return False
+            final = events[-1]
+            return (
+                final.exp_id == exp_id
+                and final.stage == "finish"
+                and isinstance(final.payload, RunPayload)
+                and final.payload.status == "completed"
+            )
 
-        manifests = self.list_experiments()
-        # Prefer completed non-mock experiments with events, then any run with events.
-        ordered = sorted(
-            manifests,
-            key=lambda m: (m.is_mock, m.status != "completed", m.exp_id),
-        )
-        for manifest in ordered:
+        if preferred is not None:
             try:
-                if self.get_events(manifest.exp_id):
-                    return manifest.exp_id
+                if replayable(preferred):
+                    return preferred
             except (ArtifactCorruptError, ExperimentNotFoundError):
+                if not allow_alternative:
+                    raise
+            if not allow_alternative:
+                return None
+
+        # Prefer complete real runs, then complete mock examples.
+        ordered = sorted(self.list_experiments(), key=lambda m: (m.is_mock, m.exp_id))
+        for manifest in ordered:
+            if manifest.exp_id == preferred:
+                continue
+            try:
+                if replayable(manifest.exp_id):
+                    return manifest.exp_id
+            except (ArtifactCorruptError, ExperimentNotFoundError, InvalidIdentifierError):
                 continue
         return None

@@ -518,6 +518,11 @@ export interface DemoRunResponse {
   fallback_reason: string | null;
 }
 
+export interface DemoCompletion {
+  status: "completed" | "failed";
+  message: string;
+}
+
 export interface ChunkExcerptItem {
   chunk_id: string;
   book: string;
