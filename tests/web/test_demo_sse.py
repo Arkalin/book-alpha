@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import sys
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
 
 import httpx
 import pytest
@@ -22,12 +20,14 @@ from backend.app.demo import (  # noqa: E402
     DemoTaskManager,
     LiveExecutionError,
 )
-from backend.app.demo_worker import invoke_single_seed_demo  # noqa: E402
+from backend.app.demo_worker import main as run_demo_worker  # noqa: E402
+from backend.app.demo_worker import resolve_single_seed_callable  # noqa: E402
 from backend.app.main import create_app  # noqa: E402
 from backend.app.schemas import DemoRunRequest  # noqa: E402
 from backend.app.store import RunStore  # noqa: E402
 
-from bookalpha.config import load_experiment_config  # noqa: E402
+from bookalpha.agents import graph  # noqa: E402
+from bookalpha.config import ExperimentConfig  # noqa: E402
 from bookalpha.schemas import EventRecord, NodePayload, NodeStatus, RunPayload  # noqa: E402
 
 
@@ -225,8 +225,7 @@ def test_disconnect_and_reconnect_mid_stream_uses_single_producer(repo_root: Pat
 
         # Subscriber 2 reconnects with Last-Event-ID and receives remaining events.
         remaining = [
-            frame
-            async for frame in manager.stream_task(task_id, last_event_id=f"{task_id}-1")
+            frame async for frame in manager.stream_task(task_id, last_event_id=f"{task_id}-1")
         ]
         assert [f["id"] for f in remaining] == [f"{task_id}-2", f"{task_id}-3"]
         assert runner.start_count == 1
@@ -263,11 +262,11 @@ def test_subprocess_timeout_kills_worker_before_post_timeout_write_and_falls_bac
                 "exp_dir = runs_dir / exp_id",
                 "exp_dir.mkdir(parents=True, exist_ok=True)",
                 "start_line = (",
-                "    '{\"event_id\":\"live-start\",\"exp_id\":\"' + exp_id + '\",'",
-                "    '\"timestamp\":\"2024-01-01T00:00:00Z\",\"stage\":\"start\",'",
-                "    '\"event_type\":\"run_status\",\"seed_id\":null,\"node_id\":null,'",
-                "    '\"role\":null,\"message\":\"running\",'",
-                "    '\"payload\":{\"status\":\"running\",\"budget\":2,\"evaluated\":0}}'",
+                '    \'{"event_id":"live-start","exp_id":"\' + exp_id + \'",\'',
+                '    \'"timestamp":"2024-01-01T00:00:00Z","stage":"start",\'',
+                '    \'"event_type":"run_status","seed_id":null,"node_id":null,\'',
+                '    \'"role":null,"message":"running",\'',
+                '    \'"payload":{"status":"running","budget":2,"evaluated":0}}\'',
                 ")",
                 "(exp_dir / 'events.jsonl').write_text(start_line + '\\n', encoding='utf-8')",
                 "time.sleep(0.8)",
@@ -332,26 +331,23 @@ def test_subprocess_timeout_kills_worker_before_post_timeout_write_and_falls_bac
     asyncio.run(run())
 
 
-def test_default_runner_stops_immediately_after_first_round_accepted_and_passes_topic(
+def test_default_runner_waits_for_the_accepted_worker_to_finish_persisting(
     repo_root: Path, tmp_path: Path
 ) -> None:
     topic_file = tmp_path / "captured_topic.txt"
-    seed2_file = tmp_path / "seed2_opened.txt"
+    persisted_file = tmp_path / "persisted.txt"
     worker_script = tmp_path / "single_seed_worker.py"
     worker_script.write_text(
         "\n".join(
             [
-                "import json, os, sys, time",
+                "import json, sys, time",
                 "from pathlib import Path",
                 "runs_dir = Path(sys.argv[1])",
                 "exp_id = sys.argv[2]",
                 "topic = sys.argv[3]",
                 "topic_file = Path(sys.argv[4])",
-                "seed2_file = Path(sys.argv[5])",
-                "topic_file.write_text(",
-                "    json.dumps({'arg': topic, 'env': os.environ.get('BOOKALPHA_DEMO_TOPIC')}),",
-                "    encoding='utf-8',",
-                ")",
+                "persisted_file = Path(sys.argv[5])",
+                "topic_file.write_text(topic, encoding='utf-8')",
                 "exp_dir = runs_dir / exp_id",
                 "exp_dir.mkdir(parents=True, exist_ok=True)",
                 "events_path = exp_dir / 'events.jsonl'",
@@ -372,8 +368,14 @@ def test_default_runner_stops_immediately_after_first_round_accepted_and_passes_
                 "    }),",
                 "]",
                 "events_path.write_text('\\n'.join(lines) + '\\n', encoding='utf-8')",
-                "time.sleep(0.5)",
-                "seed2_file.write_text('OPENED_SEED_2', encoding='utf-8')",
+                "time.sleep(0.1)",
+                "end = json.loads(lines[0])",
+                "end.update(event_id='e3', stage='finish',",
+                "    payload={'status': 'completed', 'budget': 3, 'evaluated': 1})",
+                "with events_path.open('a') as stream:",
+                "    stream.write(json.dumps(end) + '\\n')",
+                "time.sleep(0.1)",
+                "persisted_file.write_text('completed', encoding='utf-8')",
             ]
         ),
         encoding="utf-8",
@@ -389,7 +391,7 @@ def test_default_runner_stops_immediately_after_first_round_accepted_and_passes_
             exp_id,
             topic,
             str(topic_file),
-            str(seed2_file),
+            str(persisted_file),
         ]
 
     runner = DefaultLiveDemoRunner(
@@ -409,59 +411,55 @@ def test_default_runner_stops_immediately_after_first_round_accepted_and_passes_
                 timeout_seconds=3.0,
             )
         ]
-        await asyncio.sleep(0.6)
-        assert not seed2_file.exists(), "Worker should stop immediately after round-1 ACCEPTED"
+        assert persisted_file.read_text(encoding="utf-8") == "completed"
         assert topic_file.exists()
         assert "intraday volume reversal" in topic_file.read_text(encoding="utf-8")
         assert any(
             isinstance(e.payload, NodePayload) and e.payload.status == NodeStatus.ACCEPTED
             for e in collected
         )
-        assert collected[-1].stage == "finish"
+        assert collected[-1].event_id == "e3"
         assert all(e.seed_id in {None, "seed-1"} for e in collected)
 
     asyncio.run(run())
 
 
-def test_invoke_single_seed_demo_forwards_topic_and_bounds(repo_root: Path) -> None:
-    cfg = load_experiment_config(repo_root / "configs" / "ablations" / "full.yaml")
-    captured: dict[str, Any] = {}
+def test_demo_worker_forwards_topic_and_bounds_to_production_target(
+    repo_root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[str, str | None]] = []
 
     def _fake_m4_single_seed(
-        config: Any,
+        config: ExperimentConfig,
         *,
         exp_id: str,
-        topic: str,
-        max_iterations: int,
-        max_seeds: int,
-        single_seed: bool,
-    ) -> str:
-        captured.update(
-            {
-                "config": config,
-                "exp_id": exp_id,
-                "topic": topic,
-                "max_iterations": max_iterations,
-                "max_seeds": max_seeds,
-                "single_seed": single_seed,
-                "env_topic": os.environ.get("BOOKALPHA_DEMO_TOPIC"),
-            }
-        )
-        return exp_id
+        topic: str | None = None,
+    ) -> Path:
+        calls.append((exp_id, topic))
+        assert config.evolution.budget == config.evolution.max_iter_per_seed == 2
+        assert Path(config.base.paths.runs_dir) == tmp_path
+        return tmp_path / exp_id
 
-    result = invoke_single_seed_demo(
-        cfg,
-        exp_id="live-demo-1",
-        topic="turnover liquidity shock",
-        max_iterations=2,
-        runner_fn=_fake_m4_single_seed,
+    monkeypatch.setattr(graph, "run_single_seed_demo", _fake_m4_single_seed, raising=False)
+    result = run_demo_worker(
+        [
+            "--config",
+            str(repo_root / "configs" / "ablations" / "full.yaml"),
+            "--runs-dir",
+            str(tmp_path),
+            "--exp-id",
+            "live-demo-1",
+            "--topic=turnover liquidity shock",
+            "--max-iterations",
+            "2",
+        ]
     )
-    assert result == "live-demo-1"
-    assert captured["topic"] == "turnover liquidity shock"
-    assert captured["env_topic"] == "turnover liquidity shock"
-    assert captured["max_iterations"] == 2
-    assert captured["max_seeds"] == 1
-    assert captured["single_seed"] is True
+    assert result == 0
+    assert calls == [("live-demo-1", "turnover liquidity shock")]
+
+    monkeypatch.delattr(graph, "run_single_seed_demo")
+    with pytest.raises(NotImplementedError):
+        resolve_single_seed_callable()
 
 
 def test_default_runner_live_mode_timeout_raises_execution_error(

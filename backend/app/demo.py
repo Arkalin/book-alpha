@@ -11,12 +11,17 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from tempfile import TemporaryFile
 from typing import Literal, Protocol
 from uuid import uuid4
 
-from bookalpha.schemas import EventRecord, NodePayload, NodeStatus, RunPayload
+import yaml
+from dotenv import dotenv_values
 
-from .config import BackendSettings
+from bookalpha.config import load_experiment_config
+from bookalpha.schemas import EventRecord, NodePayload, RunPayload
+
+from .config import REPO_ROOT, BackendSettings
 from .schemas import DemoRunRequest, DemoRunResponse
 from .store import ExperimentNotFoundError, RunStore
 
@@ -80,10 +85,14 @@ async def _terminate_subprocess(
     await proc.wait()
 
 
-def _read_new_events(events_path: Path, emitted: int) -> list[EventRecord]:
+def _read_new_events(events_path: Path, emitted: int, *, finished: bool) -> list[EventRecord]:
     if not events_path.is_file():
         return []
-    lines = [line for line in events_path.read_bytes().splitlines() if line.strip()]
+    raw = events_path.read_bytes()
+    if not finished and not raw.endswith(b"\n"):
+        # M4 may still be appending the last JSONL record.
+        raw = raw.rpartition(b"\n")[0]
+    lines = [line for line in raw.splitlines() if line.strip()]
     if emitted >= len(lines):
         return []
     return [EventRecord.model_validate_json(line) for line in lines[emitted:]]
@@ -108,17 +117,13 @@ class DefaultLiveDemoRunner:
         self.terminate_grace_seconds = terminate_grace_seconds
 
     def is_available(self) -> tuple[bool, str | None]:
-        if not os.environ.get("LLM_API_KEY"):
-            return (
-                False,
-                "LLM_API_KEY is not configured; falling back to offline event replay.",
-            )
-        if not self.config_path.is_file():
-            return (
-                False,
-                f"Evolution config {self.config_path.name} not found; "
-                "falling back to offline event replay.",
-            )
+        try:
+            config = load_experiment_config(self.config_path)
+        except (ValueError, OSError, yaml.YAMLError) as exc:
+            return False, f"Cannot load evolution config: {exc}"
+        key = config.llm.provider.api_key_env
+        if not os.environ.get(key, dotenv_values(REPO_ROOT / ".env").get(key)):
+            return False, f"{key} is not configured; falling back to offline event replay."
         return (True, None)
 
     def _build_command(
@@ -130,9 +135,7 @@ class DefaultLiveDemoRunner:
         max_iterations: int,
     ) -> list[str]:
         if self.command_builder is not None:
-            return self.command_builder(
-                self.config_path, runs_dir, exp_id, topic, max_iterations
-            )
+            return self.command_builder(self.config_path, runs_dir, exp_id, topic, max_iterations)
         cmd = [
             sys.executable,
             "-m",
@@ -143,8 +146,7 @@ class DefaultLiveDemoRunner:
             str(runs_dir),
             "--exp-id",
             exp_id,
-            "--topic",
-            topic,
+            f"--topic={topic}",
             "--max-iterations",
             str(max_iterations),
         ]
@@ -170,141 +172,52 @@ class DefaultLiveDemoRunner:
             max_iterations=max_iterations,
         )
 
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env={**os.environ, "BOOKALPHA_DEMO_TOPIC": topic},
-        )
-
-        emitted = 0
-        first_seed_id: str | None = None
-        last_evaluated = 0
-        saw_finish = False
         deadline = asyncio.get_running_loop().time() + timeout_seconds
-
-        try:
-            while True:
-                new_events = _read_new_events(events_path, emitted)
-                for event in new_events:
-                    emitted += 1
-                    if event.seed_id is not None and first_seed_id is None:
-                        first_seed_id = event.seed_id
-
-                    # Guard single-seed semantics: never open a second seed in demo mode.
-                    if (
-                        first_seed_id is not None
-                        and event.seed_id is not None
-                        and event.seed_id != first_seed_id
+        # The worker streams through JSONL, so its diagnostics must never block on pipe buffers.
+        with TemporaryFile() as stderr:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=stderr,
+            )
+            emitted = 0
+            seed_ids: set[str] = set()
+            try:
+                while True:
+                    returncode = proc.returncode
+                    for event in _read_new_events(
+                        events_path, emitted, finished=returncode is not None
                     ):
-                        await _terminate_subprocess(
-                            proc, grace_seconds=self.terminate_grace_seconds
-                        )
-                        if not saw_finish:
-                            saw_finish = True
-                            yield EventRecord(
-                                event_id=f"{task_id}-single-seed-finish",
-                                exp_id=exp_id,
-                                timestamp=datetime.now(UTC),
-                                stage="finish",
-                                event_type="run_status",
-                                message="Single-seed demo completed.",
-                                payload=RunPayload(
-                                    status="completed",
-                                    budget=max_iterations,
-                                    evaluated=min(last_evaluated, max_iterations),
-                                ),
-                            )
-                        return
-
-                    if isinstance(event.payload, NodePayload):
-                        last_evaluated = event.payload.evaluated
-                    elif isinstance(event.payload, RunPayload):
-                        last_evaluated = event.payload.evaluated
-                        if event.stage == "finish" or event.payload.status in {
-                            "completed",
-                            "failed",
-                        }:
-                            saw_finish = True
-
-                    yield event
-
-                    # Stop immediately once the first seed achieves ACCEPTED in demo mode.
-                    if (
-                        isinstance(event.payload, NodePayload)
-                        and event.payload.status == NodeStatus.ACCEPTED
-                    ):
-                        await _terminate_subprocess(
-                            proc, grace_seconds=self.terminate_grace_seconds
-                        )
-                        if not saw_finish:
-                            saw_finish = True
-                            yield EventRecord(
-                                event_id=f"{task_id}-accepted-finish",
-                                exp_id=exp_id,
-                                timestamp=datetime.now(UTC),
-                                stage="finish",
-                                event_type="run_status",
-                                seed_id=first_seed_id,
-                                node_id=event.node_id,
-                                message=(
-                                    f"Single-seed demo accepted factor {event.node_id} "
-                                    f"(topic={topic or 'default'})."
-                                ),
-                                payload=RunPayload(
-                                    status="completed",
-                                    budget=max_iterations,
-                                    evaluated=min(last_evaluated, max_iterations),
-                                ),
-                            )
-                        return
-
-                if proc.returncode is not None:
-                    # Flush any events persisted right before process exit.
-                    for event in _read_new_events(events_path, emitted):
                         emitted += 1
-                        if (
-                            first_seed_id is not None
-                            and event.seed_id is not None
-                            and event.seed_id != first_seed_id
-                        ):
-                            break
-                        if isinstance(event.payload, RunPayload) and event.payload.status in {
-                            "completed",
-                            "failed",
-                        }:
-                            saw_finish = True
+                        if event.seed_id is not None:
+                            seed_ids.add(event.seed_id)
+                            if len(seed_ids) > 1:
+                                raise LiveExecutionError("Live demo worker opened multiple seeds.")
                         yield event
 
-                    stderr_bytes = await proc.stderr.read() if proc.stderr is not None else b""
-                    stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
+                    if returncode is not None:
+                        if returncode != 0:
+                            size = stderr.seek(0, os.SEEK_END)
+                            stderr.seek(max(0, size - 8192))
+                            diagnostic = stderr.read().decode("utf-8", errors="replace").strip()
+                            reason = (
+                                "Live evolution worker is not implemented yet."
+                                if returncode == _SUBPROCESS_NOT_IMPLEMENTED_EXIT_CODE
+                                else f"Live demo worker exited with status {returncode}."
+                            )
+                            raise LiveExecutionError(diagnostic or reason)
+                        return
 
-                    if proc.returncode == _SUBPROCESS_NOT_IMPLEMENTED_EXIT_CODE:
+                    if asyncio.get_running_loop().time() >= deadline:
                         raise LiveExecutionError(
-                            stderr_text or "Live evolution worker is not implemented yet.",
-                            stage="error",
+                            f"Live demo timed out after {timeout_seconds:.1f}s "
+                            f"(topic={topic or 'default'}).",
+                            stage="timeout",
                         )
-                    if proc.returncode != 0:
-                        raise LiveExecutionError(
-                            stderr_text
-                            or f"Live demo worker exited with status {proc.returncode}.",
-                            stage="error",
-                        )
-                    return
 
-                if asyncio.get_running_loop().time() >= deadline:
-                    await _terminate_subprocess(
-                        proc, grace_seconds=self.terminate_grace_seconds
-                    )
-                    raise LiveExecutionError(
-                        f"Live demo timed out after {timeout_seconds:.1f}s "
-                        f"(topic={topic or 'default'}).",
-                        stage="timeout",
-                    )
-
-                await asyncio.sleep(self.poll_interval_seconds)
-        finally:
-            await _terminate_subprocess(proc, grace_seconds=self.terminate_grace_seconds)
+                    await asyncio.sleep(self.poll_interval_seconds)
+            finally:
+                await _terminate_subprocess(proc, grace_seconds=self.terminate_grace_seconds)
 
 
 @dataclass
@@ -380,9 +293,7 @@ class DemoTaskManager:
         elif request.mode == "live":
             available, reason = self.live_runner.is_available()
             if not available:
-                raise DemoUnavailableError(
-                    reason or "Live evolution demo runner is not available."
-                )
+                raise DemoUnavailableError(reason or "Live evolution demo runner is not available.")
             task = DemoTask(
                 task_id=task_id,
                 requested_mode="live",
@@ -448,8 +359,7 @@ class DemoTaskManager:
         if source_exp_id is None:
             prefix = f"{fallback_context} " if fallback_context else ""
             raise DemoUnavailableError(
-                f"{prefix}No persisted experiment with events.jsonl found in "
-                f"{self.store.runs_dir}."
+                f"{prefix}No persisted experiment with events.jsonl found in {self.store.runs_dir}."
             )
         return source_exp_id
 
@@ -631,9 +541,7 @@ class DemoTaskManager:
         self._ensure_producer_started(task)
 
         interval_ms = (
-            interval_ms_override
-            if interval_ms_override is not None
-            else task.replay_interval_ms
+            interval_ms_override if interval_ms_override is not None else task.replay_interval_ms
         )
         cond = task.get_condition()
         cursor = 0
@@ -667,11 +575,7 @@ class DemoTaskManager:
                     continue
 
             for event in batch:
-                if (
-                    task.requested_mode == "replay"
-                    and emitted_count > 0
-                    and interval_ms > 0
-                ):
+                if task.requested_mode == "replay" and emitted_count > 0 and interval_ms > 0:
                     await asyncio.sleep(interval_ms / 1000.0)
                 emitted_count += 1
                 yield _format_sse_frame(event)

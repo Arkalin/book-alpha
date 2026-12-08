@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import argparse
 import importlib
-import inspect
-import os
 import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
+from dotenv import load_dotenv
+
 from bookalpha.config import ExperimentConfig, load_experiment_config
+
+from .config import REPO_ROOT
 
 
 def resolve_single_seed_callable(
@@ -29,11 +31,10 @@ def resolve_single_seed_callable(
         return cast(Callable[..., Any], resolved)
 
     graph_module = importlib.import_module("bookalpha.agents.graph")
-    for candidate_name in ("run_single_seed_demo", "run_demo_seed", "run_evolution_loop"):
-        candidate = getattr(graph_module, candidate_name, None)
-        if callable(candidate):
-            return cast(Callable[..., Any], candidate)
-    raise NotImplementedError("No single-seed evolution entrypoint found in bookalpha.agents.graph")
+    candidate = getattr(graph_module, "run_single_seed_demo", None)
+    if not callable(candidate):
+        raise NotImplementedError("The M4 single-seed evolution entrypoint is not installed.")
+    return cast(Callable[..., Any], candidate)
 
 
 def invoke_single_seed_demo(
@@ -41,36 +42,12 @@ def invoke_single_seed_demo(
     *,
     exp_id: str,
     topic: str,
-    max_iterations: int,
     runner_fn: Callable[..., Any] | None = None,
     runner_target: str | None = None,
 ) -> Any:
-    """Invoke a single-seed evolution entrypoint, passing `topic` and single-seed bounds.
-
-    This adapter sets `BOOKALPHA_DEMO_TOPIC` and forwards `topic`, `max_iterations`,
-    `max_seeds=1`, or `single_seed=True` whenever the resolved M4 callable accepts them.
-    """
+    """Only call the dedicated M4 demo entrypoint, with its topic and bounded config."""
     fn = runner_fn or resolve_single_seed_callable(runner_target)
-    os.environ["BOOKALPHA_DEMO_TOPIC"] = topic
-
-    params = inspect.signature(fn).parameters
-    accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-
-    kwargs: dict[str, Any] = {}
-    if "exp_id" in params or accepts_var_kw:
-        kwargs["exp_id"] = exp_id
-    if "resume" in params:
-        kwargs["resume"] = False
-    if "topic" in params or accepts_var_kw:
-        kwargs["topic"] = topic
-    if "max_iterations" in params or accepts_var_kw:
-        kwargs["max_iterations"] = max_iterations
-    if "max_seeds" in params or accepts_var_kw:
-        kwargs["max_seeds"] = 1
-    if "single_seed" in params or accepts_var_kw:
-        kwargs["single_seed"] = True
-
-    return fn(config, **kwargs)
+    return fn(config, exp_id=exp_id, topic=topic or None)
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -86,18 +63,18 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
+    load_dotenv(REPO_ROOT / ".env", override=False)
     overrides: dict[str, object] = {
         "base.paths.runs_dir": str(args.runs_dir),
         "evolution.budget": args.max_iterations,
         "evolution.max_iter_per_seed": args.max_iterations,
     }
-    config = load_experiment_config(args.config, overrides=overrides)
     try:
+        config = load_experiment_config(args.config, overrides=overrides)
         invoke_single_seed_demo(
             config,
             exp_id=args.exp_id,
             topic=args.topic,
-            max_iterations=args.max_iterations,
             runner_target=args.runner_target,
         )
     except NotImplementedError as exc:
