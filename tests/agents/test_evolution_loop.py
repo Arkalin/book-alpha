@@ -25,7 +25,7 @@ from bookalpha.agents.state import (
 from bookalpha.config import ExperimentConfig, LLMConfig, load_experiment_config
 from bookalpha.data import loader
 from bookalpha.diagnostics import engine
-from bookalpha.rag import tools
+from bookalpha.rag.bound import RetrievalTools
 from bookalpha.sandbox import runner
 from bookalpha.schemas import (
     AgentDecision,
@@ -237,7 +237,7 @@ def offline(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> OfflineRun:
         },
         market_loader=Mock(wraps=market.load_market_data),
         alpha_loader=Mock(wraps=market.load_alpha158),
-        labeler=Mock(wraps=market.compute_forward_returns),
+        labeler=Mock(wraps=market.load_forward_returns),
         sandbox=Mock(wraps=factors.execute_factor_in_sandbox),
         idea_search=Mock(wraps=rag.search_alpha_ideas),
         remediation_search=Mock(wraps=rag.search_remediation),
@@ -247,12 +247,12 @@ def offline(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> OfflineRun:
     )
     monkeypatch.setattr(loader, "load_market_data", run.market_loader)
     monkeypatch.setattr(loader, "load_alpha158", run.alpha_loader)
-    monkeypatch.setattr(loader, "compute_forward_returns", run.labeler)
+    monkeypatch.setattr(loader, "load_forward_returns", run.labeler)
     monkeypatch.setattr(runner, "execute_factor_in_sandbox", run.sandbox)
     monkeypatch.setattr(engine, "FactorEvaluator", run.evaluator_factory)
-    monkeypatch.setattr(tools, "search_alpha_ideas", run.idea_search)
-    monkeypatch.setattr(tools, "search_remediation", run.remediation_search)
-    monkeypatch.setattr(tools, "get_chapter_context", run.chapter_lookup)
+    monkeypatch.setattr(RetrievalTools, "search_alpha_ideas", run.idea_search)
+    monkeypatch.setattr(RetrievalTools, "search_remediation", run.remediation_search)
+    monkeypatch.setattr(RetrievalTools, "get_chapter_context", run.chapter_lookup)
     monkeypatch.setattr(llm, "create_llm_client", run.client_factory)
     return run
 
@@ -309,11 +309,12 @@ def test_evolution_ablations(
         config.base, universe=None, mode=SplitMode.EVOLUTION
     )
     offline.evaluator_factory.assert_called_once_with(config, mode=SplitMode.EVOLUTION)
-    offline.labeler.assert_called_once()
-    assert offline.labeler.call_args.kwargs == {
-        "horizons": config.base.labels.diagnostic_horizons,
-        "valid_end_date": config.base.splits.valid.end_date,
-    }
+    offline.labeler.assert_called_once_with(
+        config.base,
+        mode=SplitMode.EVOLUTION,
+        horizons=config.base.labels.diagnostic_horizons,
+        market=offline.sandbox.call_args.args[1],
+    )
     first, best, degraded, accepted = memory.load_evolution_tree(run_dir)
     assert [node.diagnosis for node in (first, best, degraded, accepted)] == offline.reports
     assert [node.status for node in (first, best, degraded, accepted)] == [
@@ -600,7 +601,7 @@ def test_callbacks_and_manifests_follow_durable_artifacts(
     monkeypatch.setattr(graph, "build_evolution_graph", build)
     monkeypatch.setattr(graph, "save_manifest", inspect_checkpoint)
 
-    services = graph.default_evolution_services()
+    services = graph.default_evolution_services(config)
     run_dir = graph._run_evolution_loop(config, exp_id=EXP_ID, services=services, on_event=on_event)
 
     build.assert_called_once()

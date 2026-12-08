@@ -82,18 +82,18 @@ def _load_runtime_context(
     alpha158 = services.load_alpha158(base, mode=mode)
     if not df.index.equals(alpha158.index):
         raise ValueError("Market data and Alpha158 indexes are misaligned")
-    valid_end = base.splits.valid.end_date if base.labels.enforce_valid_end_mask else None
+    labels = services.load_forward_returns(
+        base, mode=mode, horizons=base.labels.diagnostic_horizons, market=df
+    )
+    if any(not df.index.equals(label.index) for label in labels.values()):
+        raise ValueError("Market data and forward return indexes are misaligned")
     return RuntimeContext(
         exp_id=exp_id,
         run_dir=run_dir,
         config=config,
         services=services,
         df=df,
-        labels=services.compute_forward_returns(
-            df,
-            horizons=base.labels.diagnostic_horizons,
-            valid_end_date=valid_end,
-        ),
+        labels=labels,
         alpha158_factors={column: alpha158[column] for column in alpha158},
         evaluator=services.evaluator_factory(config, mode=mode),
         on_event=on_event,
@@ -396,7 +396,7 @@ def build_evolution_graph(
             if key not in standalone_contexts:
                 standalone_contexts[key] = _load_runtime_context(
                     experiment,
-                    services or default_evolution_services(),
+                    services or default_evolution_services(experiment),
                     exp_id=exp_id,
                     run_dir=run_dir,
                     on_event=on_event,
@@ -1116,7 +1116,7 @@ def _run_locked_evolution_loop(
     elif run_dir.exists():
         raise FileExistsError(f"Run directory already exists: {run_dir}")
 
-    resolved_services = services or default_evolution_services()
+    resolved_services = services or default_evolution_services(config)
     ctx = _load_runtime_context(
         config, resolved_services, exp_id=exp_id, run_dir=run_dir, on_event=on_event
     )

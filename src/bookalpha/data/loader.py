@@ -64,3 +64,15 @@ def compute_forward_returns(
     raise NotImplementedError(
         "bookalpha.data.loader.compute_forward_returns is not implemented yet (planned for M1)."
     )
+
+
+def load_forward_returns(
+    config: BaseConfig,
+    *,
+    universe: str | None = None,
+    mode: SplitMode = SplitMode.EVOLUTION,
+    horizons: Sequence[int] = (1, 2, 3, 5, 10, 20),
+    market: pd.DataFrame | None = None,
+) -> dict[int, pd.Series]:
+    """Use split-local quotes even after a symbol leaves the membership panel."""
+    raise NotImplementedError("bookalpha.data.loader.load_forward_returns is planned for M1.")

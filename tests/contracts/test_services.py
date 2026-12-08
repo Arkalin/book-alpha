@@ -21,6 +21,7 @@ from bookalpha.testing import backtest, demo, factors, market, rag
     [
         (loader.load_market_data, market.load_market_data),
         (loader.compute_forward_returns, market.compute_forward_returns),
+        (loader.load_forward_returns, market.load_forward_returns),
         (loader.load_alpha158, market.load_alpha158),
         (tools.search_alpha_ideas, rag.search_alpha_ideas),
         (tools.search_remediation, rag.search_remediation),

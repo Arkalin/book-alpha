@@ -56,6 +56,11 @@ def _build_rag_tools(
     chunk_library_map: dict[str, LibraryType] | None,
     rag_citations: list[str] | None,
 ) -> list[ToolSpec]:
+    defaults = services.retrieval
+    view = defaults.default_view if defaults else "mechanism_card"
+    proxyable = defaults.include_proxyable if defaults else True
+    top_k = defaults.top_k if defaults else 5
+
     def record(results: list[RetrievalResult]) -> list[RetrievalResult]:
         for item in results:
             if chunk_library_map is not None:
@@ -72,15 +77,17 @@ def _build_rag_tools(
                 args["query"],
                 factor_family=args.get("factor_family"),
                 exclude_chapters=args.get("exclude_chapters"),
-                view=args.get("view", "mechanism_card"),
-                include_proxyable=args.get("include_proxyable", True),
-                top_k=args.get("top_k", 5),
+                view=args.get("view", view),
+                include_proxyable=args.get("include_proxyable", proxyable),
+                top_k=args.get("top_k", top_k),
             )
         )
 
     def search_remediation(args: dict[str, Any]) -> list[RetrievalResult]:
         return record(
-            services.search_remediation(args["symptoms"], args["query"], top_k=args.get("top_k", 5))
+            services.search_remediation(
+                args["symptoms"], args["query"], top_k=args.get("top_k", top_k)
+            )
         )
 
     tools = []
@@ -98,10 +105,10 @@ def _build_rag_tools(
                         "view": {
                             "type": "string",
                             "enum": ["mechanism_card", "raw_chunk"],
-                            "default": "mechanism_card",
+                            "default": view,
                         },
-                        "include_proxyable": {"type": "boolean", "default": True},
-                        "top_k": {"type": "integer", "default": 5},
+                        "include_proxyable": {"type": "boolean", "default": proxyable},
+                        "top_k": {"type": "integer", "default": top_k},
                     },
                     "required": ["query"],
                 },
@@ -118,7 +125,7 @@ def _build_rag_tools(
                     "properties": {
                         "symptoms": {"type": "array", "items": {"type": "string"}},
                         "query": {"type": "string"},
-                        "top_k": {"type": "integer", "default": 5},
+                        "top_k": {"type": "integer", "default": top_k},
                     },
                     "required": ["symptoms", "query"],
                 },

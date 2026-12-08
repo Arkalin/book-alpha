@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
     from bookalpha.config import RAGConfig
@@ -14,7 +14,16 @@ class HybridRetriever:
         self.config = config
 
     def search(
-        self, query: str, *, library_type: LibraryType, top_k: int = 5
+        self,
+        query: str,
+        *,
+        library_type: LibraryType,
+        top_k: int = 5,
+        factor_family: str | None = None,
+        exclude_chapters: list[str] | None = None,
+        symptoms: list[str] | None = None,
+        include_proxyable: bool | None = None,
+        view: Literal["mechanism_card", "raw_chunk"] | None = None,
     ) -> list[RetrievalResult]:
         raise NotImplementedError(
             "bookalpha.rag.retriever.HybridRetriever.search is not implemented yet "

@@ -81,3 +81,21 @@ def compute_forward_returns(
     groups = prices.groupby(keys)
     entry = groups.shift(-1)
     return {h: groups.shift(-(h + 1)) / entry - 1 for h in horizons}
+
+
+def load_forward_returns(
+    config: BaseConfig,
+    *,
+    universe: str | None = None,
+    mode: SplitMode = SplitMode.EVOLUTION,
+    horizons: Sequence[int] = (1, 2, 3, 5, 10, 20),
+    market: pd.DataFrame | None = None,
+) -> dict[int, pd.Series]:
+    """Compute on full synthetic quotes, then select membership-date observations."""
+    quotes = load_market_data(config, universe=universe, mode=mode)
+    labels = compute_forward_returns(
+        quotes, horizons=horizons, valid_end_date=config.splits.valid.end_date
+    )
+    if market is None:
+        return labels
+    return {h: label.loc[market.index] for h, label in labels.items()}

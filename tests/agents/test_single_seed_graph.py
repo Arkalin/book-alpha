@@ -198,14 +198,14 @@ def offline(tmp_path: Path) -> OfflineSeed:
 
     market_loader = Mock(wraps=market.load_market_data)
     alpha158_loader = Mock(wraps=market.load_alpha158)
-    labeler = Mock(wraps=market.compute_forward_returns)
+    labeler = Mock(wraps=market.load_forward_returns)
     sandbox = Mock(wraps=factors.execute_factor_in_sandbox)
     evaluator = Mock(wraps=factors.FactorEvaluator(config))
     evaluator_factory = Mock(return_value=evaluator)
     services = EvolutionServices(
         load_market_data=market_loader,
         load_alpha158=alpha158_loader,
-        compute_forward_returns=labeler,
+        load_forward_returns=labeler,
         search_alpha_ideas=rag.search_alpha_ideas,
         search_remediation=rag.search_remediation,
         get_chapter_context=rag.get_chapter_context,
@@ -780,10 +780,12 @@ def test_standalone_lazily_loads_evolution_data_and_streams(
         offline.evaluator_factory,
     ):
         assert service.call_count == 1
-    assert offline.labeler.call_args.kwargs == {
-        "horizons": config.base.labels.diagnostic_horizons,
-        "valid_end_date": config.base.splits.valid.end_date,
-    }
+    offline.labeler.assert_called_once_with(
+        config.base,
+        mode=SplitMode.EVOLUTION,
+        horizons=config.base.labels.diagnostic_horizons,
+        market=offline.sandbox.call_args.args[1],
+    )
     assert [event.stage for event in offline.events] == [
         "hypothesis",
         "critic_review",
@@ -812,4 +814,4 @@ def test_graph_with_config_only_resolves_default_services_lazily(
     factory.assert_not_called()
 
     assert graph.invoke(INITIAL)["terminal_status"] == NodeStatus.ACCEPTED
-    factory.assert_called_once_with()
+    factory.assert_called_once_with(offline.ctx.config)

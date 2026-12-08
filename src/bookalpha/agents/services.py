@@ -9,11 +9,16 @@ from bookalpha.schemas import SplitMode
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
-    from datetime import date
 
     import pandas as pd
 
-    from bookalpha.config import BaseConfig, EvolutionConfig, ExperimentConfig, LLMConfig
+    from bookalpha.config import (
+        BaseConfig,
+        EvolutionConfig,
+        ExperimentConfig,
+        LLMConfig,
+        RetrievalConfig,
+    )
     from bookalpha.schemas import ChapterContext, RetrievalResult, SandboxReport
     from bookalpha.utils.llm import RoleLLMClient, UsageCallback
 
@@ -31,10 +36,11 @@ class _DataLoader(Protocol):
 class _ForwardReturns(Protocol):
     def __call__(
         self,
-        df: pd.DataFrame,
+        config: BaseConfig,
         *,
-        horizons: Sequence[int] = (1, 2, 3, 5, 10, 20),
-        valid_end_date: date | None = None,
+        mode: SplitMode,
+        horizons: Sequence[int],
+        market: pd.DataFrame,
     ) -> dict[int, pd.Series]: ...
 
 
@@ -101,15 +107,16 @@ def _default_load_alpha158(
     return loader.load_alpha158(config, universe=universe, mode=mode)
 
 
-def _default_compute_forward_returns(
-    df: pd.DataFrame,
+def _default_load_forward_returns(
+    config: BaseConfig,
     *,
-    horizons: Sequence[int] = (1, 2, 3, 5, 10, 20),
-    valid_end_date: date | None = None,
+    mode: SplitMode,
+    horizons: Sequence[int],
+    market: pd.DataFrame,
 ) -> dict[int, pd.Series]:
     from bookalpha.data import loader
 
-    return loader.compute_forward_returns(df, horizons=horizons, valid_end_date=valid_end_date)
+    return loader.load_forward_returns(config, mode=mode, horizons=horizons, market=market)
 
 
 def _default_search_alpha_ideas(
@@ -184,14 +191,28 @@ class EvolutionServices:
 
     load_market_data: _DataLoader = _default_load_market_data
     load_alpha158: _DataLoader = _default_load_alpha158
-    compute_forward_returns: _ForwardReturns = _default_compute_forward_returns
+    load_forward_returns: _ForwardReturns = _default_load_forward_returns
     search_alpha_ideas: _IdeaSearch = _default_search_alpha_ideas
     search_remediation: _RemediationSearch = _default_search_remediation
     get_chapter_context: _ChapterContextLookup = _default_get_chapter_context
     execute_factor_in_sandbox: _SandboxExecutor = _default_execute_factor_in_sandbox
     evaluator_factory: _EvaluatorFactory = _default_evaluator_factory
     llm_client_factory: _LLMClientFactory = _default_llm_client_factory
+    retrieval: RetrievalConfig | None = None
 
 
-def default_evolution_services() -> EvolutionServices:
-    return EvolutionServices()
+def default_evolution_services(config: ExperimentConfig | None = None) -> EvolutionServices:
+    if config is None or not (
+        config.evolution.use_idea_rag or config.evolution.use_remediation_rag
+    ):
+        return EvolutionServices()
+
+    from bookalpha.rag.bound import RetrievalTools
+
+    tools = RetrievalTools(config.rag, config.llm)
+    return EvolutionServices(
+        search_alpha_ideas=tools.search_alpha_ideas,
+        search_remediation=tools.search_remediation,
+        get_chapter_context=tools.get_chapter_context,
+        retrieval=config.rag.retrieval,
+    )
