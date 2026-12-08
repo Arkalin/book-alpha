@@ -34,8 +34,16 @@ from .build_plan import (
 from .certified import check_remediation_queries, import_certified, verify_index
 from .index import IndexLayout, LibraryIndex, write_index
 from .ingest import Section, _epub_section_chunks, _records
-from .local_tags import RULE_VERSION, RULES, NoMechanism, annotate_local, annotate_local_v2
+from .local_tags import (
+    RULE_VERSION,
+    RULES,
+    NoMechanism,
+    annotate_local,
+    annotate_local_v2,
+    annotate_local_v3,
+)
 from .local_tags_v2 import RULESET_SHA256, VERSION_V2
+from .local_tags_v3 import RULESET_V3_SHA256, VERSION_V3
 from .parsing import prose_passages
 from .pdf import load_poppler, load_vision_ocr, private_cache, save_private_json, sha256_file
 from .retriever import HybridRetriever
@@ -52,6 +60,7 @@ def _annotation_identity(mode: AnnotationMode, llm: LLMConfig) -> dict[str, str 
     version, digest = {
         "local_rules_v1": (RULE_VERSION, _V1_RULESET_SHA256),
         "local_rules_v2": (VERSION_V2, RULESET_SHA256),
+        "local_rules_v3": (VERSION_V3, RULESET_V3_SHA256),
     }[mode]
     return {"rule_version": version, "ruleset_sha256": digest}
 
@@ -181,6 +190,7 @@ def _alpha_source_records(
     dispatch: dict[AnnotationMode, Callable[..., providers.Annotation]] = {
         "local_rules_v1": annotate_local,
         "local_rules_v2": annotate_local_v2,
+        "local_rules_v3": annotate_local_v3,
         "openai": remote,
     }
     annotate = dispatch[mode]
@@ -212,7 +222,7 @@ def _alpha_source_records(
             "rule_version": identity["rule_version"],
             "source_location": source,
         }
-        # Replay legacy v1 entries only in v1; neither v2 nor OpenAI can see those rejects.
+        # Replay legacy v1 entries only in v1; other modes cannot see those rejects.
         legacy = (
             audit_cache / (_annotation_cache_key(audit) + ".json") if mode == RULE_VERSION else None
         )
@@ -226,7 +236,7 @@ def _alpha_source_records(
                         continue
                     replayed = True
                     if prior := _cached_annotation(
-                        candidate, text, strict=mode == "local_rules_v2"
+                        candidate, text, strict=mode in {"local_rules_v2", "local_rules_v3"}
                     ):
                         return prior
                     replayed = False

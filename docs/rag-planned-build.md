@@ -31,9 +31,14 @@ experiment or touch market inputs to build or validate the libraries.
    not rerun the certification bundle's build script.
 4. Start the existing local model adapter and verify `/health` lists the
    certified E5 and rerank models. The tagging endpoint is not needed for
-   `local_rules_v1` or `local_rules_v2`. V1 remains available for replay.
+   `local_rules_v1`, `local_rules_v2`, or `local_rules_v3`. V1 remains available for replay.
    V2 composes local evidence into source-language mechanism and diagnostic cards
-   and keeps its private annotation cache separate from V1. The ONNX adapter
+   and keeps its private annotation cache separate from V1. V3 starts with the
+   V2 frames and adds a bilingual concept, predicate, and outcome matcher.
+   V3 validates visible card text and keeps its own cache of acceptances and
+   rejections. Where source inputs are unavailable, only explicitly listed
+   daily proxies are eligible; the card describes the approximation.
+   The ONNX adapter
    does not serve OpenAI chat completions.
 
 ```sh

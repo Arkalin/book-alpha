@@ -9,7 +9,8 @@ from typing import Any
 from bookalpha.schemas.common import AVAILABLE_FIELDS, FactorFamily, Transferability
 
 from .local_tags_v2 import extract_local_v2
-from .providers import _FORMULA, Annotation, validate_annotation
+from .local_tags_v3 import extract_local_v3, guard_legacy_inputs
+from .providers import _FORMULA, Annotation, UnsafeAnnotation, validate_annotation
 
 RULE_VERSION = "local_rules_v1"
 
@@ -251,4 +252,29 @@ def annotate_local_v2(
     """Distill one locally evidenced argument, or quarantine the original chunk."""
     if (annotation := extract_local_v2(text, source, audit)) is not None:
         return annotation
+    raise NoMechanism("No eligible mechanism in the chunk")
+
+
+def annotate_local_v3(
+    text: str, source: dict[str, Any], *, audit: dict[str, Any] | None = None
+) -> Annotation:
+    """Prefer established frames, then compose a card from bounded bilingual evidence."""
+    evidence: dict[str, Any] = {}
+    try:
+        prior = extract_local_v2(text, source, evidence)
+    except UnsafeAnnotation:
+        if evidence.get("reject_reason") == "unsafe_source_label":
+            if audit is not None:
+                audit.update(evidence)
+            raise
+        prior = None
+    if prior is not None:
+        prior = guard_legacy_inputs(prior, text, source, evidence)
+        if audit is not None:
+            audit.update(evidence, extractor="v2_frame")
+        return prior
+    if (annotation := extract_local_v3(text, source, audit)) is not None:
+        return annotation
+    if audit is not None:
+        audit["reject_reason"] = evidence.get("reject_reason", "insufficient_argument")
     raise NoMechanism("No eligible mechanism in the chunk")

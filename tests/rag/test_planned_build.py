@@ -328,6 +328,33 @@ def test_local_versions_do_not_share_positive_or_negative_cache_entries(release,
     assert report["alpha_sources"]["source.pdf"]["quarantined_chunks"] == 1
     assert report["ruleset_sha256"] != manifest["ruleset_sha256"]
 
+    calls = []
+    original_v3 = planned_build.annotate_local_v3
+
+    def v3_tagger(text, source, *, audit):
+        assert audit["alpha_annotation_mode"] == "local_rules_v3"
+        calls.append(source["page"])
+        if source["page"] == 3:
+            raise planned_build.NoMechanism
+        return original_v3(text, source, audit=audit)
+
+    monkeypatch.setattr(planned_build, "annotate_local_v3", v3_tagger)
+    v3 = BuildPlan.model_validate({**v1.model_dump(), "alpha_annotation_mode": "local_rules_v3"})
+    for _ in range(2):
+        released = build_dual_library_indexes(config, llm=llm, build_plan=v3)
+        v3_manifest = json.loads(released["alpha_idea"].with_name("manifest.json").read_bytes())
+        assert v3_manifest["alpha_annotation_mode"] == "local_rules_v3"
+        assert v3_manifest["alpha_sources"]["source.pdf"]["accepted_cards"] == 1
+        assert v3_manifest["alpha_sources"]["source.pdf"]["quarantined_chunks"] == 1
+        assert v3_manifest["ruleset_sha256"] not in {
+            report["ruleset_sha256"],
+            manifest["ruleset_sha256"],
+        }
+    assert calls == [1, 3]
+    released = build_dual_library_indexes(config, llm=llm, build_plan=v2)
+    v2_replay = json.loads(released["alpha_idea"].with_name("manifest.json").read_bytes())
+    assert v2_replay["alpha_sources"]["source.pdf"]["accepted_cards"] == 2
+
 
 def test_plan_rejects_invalid_annotation_mode_workers_and_unattributed_agent_audit(release):
     _, _, plan, _ = release

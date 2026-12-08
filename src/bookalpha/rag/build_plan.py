@@ -13,7 +13,7 @@ from bookalpha.schemas import FactorFamily, Transferability
 Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 Ratio = Annotated[float, Field(ge=0, le=1)]
 PARSER_VERSION = "physical-pages-v1"
-AnnotationMode = Literal["local_rules_v1", "local_rules_v2", "openai"]
+AnnotationMode = Literal["local_rules_v1", "local_rules_v2", "local_rules_v3", "openai"]
 ReviewMode = Literal["human_attestation", "independent_agent_audit"]
 
 
