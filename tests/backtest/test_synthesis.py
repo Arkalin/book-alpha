@@ -95,21 +95,77 @@ def test_rolling_uses_only_mature_primary_labels(panel):
     with pytest.raises(ValueError, match="Test"):
         fit_synthesis(factors, labels, **{**kwargs, "market": market})
     target = {k: v[~fit_rows] for k, v in factors.items()}
-    signal = fitted.predict(target, market=market[~fit_rows])
-    # Score each factor in the new cross sections and use the last primary weights.
-    expected = pd.Series(0.0, index=signal.index)
-    for k in factors:
-        one = fit_synthesis(
-            {k: primary[k]},
-            labels[fit_rows],
-            mode=SynthesisMode.EQUAL_WEIGHT,
-            config=config,
-            splits=splits,
-        )
-        expected += (
-            one.predict({k: target[k]}, market=market[~fit_rows]) * fitted.weights[k].iloc[-1]
-        )
-    np.testing.assert_allclose(signal, expected)
+    with pytest.raises(ValueError):
+        fitted.predict(target, market=market[~fit_rows])
+
+
+def test_rolling_test_weights_follow_inclusive_primary_window():
+    days = pd.bdate_range("2021-01-04", periods=280)
+    first_test, changed_day = 134, 142
+    splits = SplitsConfig.model_validate(
+        {
+            split: {"start_date": days[start].date(), "end_date": days[end].date()}
+            for split, start, end in (
+                ("train", 0, 59),
+                ("valid", 60, 129),
+                ("test", first_test, 279),
+            )
+        }
+    )
+    cfg = load_backtest_config("configs/backtest.yaml")
+    index = pd.MultiIndex.from_product([days, range(5)], names=["datetime", "instrument"])
+    # Constant exposures preserve these two cross-sectional rankings after neutralization.
+    market = pd.DataFrame({"industry": "A", "market_cap": 100.0}, index=index)
+    ranks = np.array([[-2, -1, 0, 1, 2], [2, -2, 1, -1, 0]])
+    features = {
+        name: pd.Series(np.tile(row, len(days)), index=index)
+        for name, row in zip(("x", "y"), ranks, strict=True)
+    }
+    rng = np.random.default_rng(31)
+    outcomes = rng.normal(size=(len(days), 5)) + ranks[0] * 0.5
+    outcomes[changed_day] = ranks[0]
+    # Match the production 5-day label mask before each segment boundary.
+    for end in (60, 130, len(days)):
+        outcomes[end - 6 : end] = np.nan
+    # Sessions between Valid and Test age the rolling history without providing labels.
+    outcomes[130:first_test] = np.nan
+    labels = pd.Series(outcomes.ravel(), index=index)
+    labels.attrs.update(horizon=5, exchange_calendar=tuple(days))
+    historical = index.get_level_values("datetime") <= days[129]
+    heldout = index.get_level_values("datetime") >= days[first_test]
+    fitted = fit_synthesis(
+        {name: value[historical] for name, value in features.items()},
+        labels[historical],
+        market=market[historical],
+        config=cfg,
+        splits=splits,
+        mode=SynthesisMode.ROLLING_ICIR,
+    )
+    target = {name: value[heldout] for name, value in features.items()}
+    test_market = market[heldout]
+    rolling = fitted.with_test_weights(target, labels[heldout], market=test_market)
+    ranking = pd.DataFrame(outcomes).rank(axis=1).to_numpy()
+    day_ics = pd.DataFrame(
+        [[np.corrcoef(row, feature)[0, 1] for feature in ranks] for row in ranking]
+    )
+    for t in (first_test, changed_day + 6, changed_day + 120, len(days) - 1):
+        window = day_ics.iloc[t - 120 : t - 6 + 1]
+        icir = window.mean() / window.std()
+        np.testing.assert_allclose(rolling.weights.loc[days[t]], icir / icir.abs().sum())
+
+    changed = labels[heldout].copy()
+    changed.loc[days[changed_day]] *= -1
+    other = fitted.with_test_weights(target, changed, market=test_market)
+    signal = rolling.predict(target, market=test_market)
+    alternative = other.predict(target, market=test_market)
+    for t in (changed_day + 6, changed_day + 120):
+        assert not np.allclose(signal.loc[days[t]], alternative.loc[days[t]])
+    np.testing.assert_allclose(
+        signal.loc[: days[changed_day + 5]], alternative.loc[: days[changed_day + 5]]
+    )
+    np.testing.assert_allclose(
+        signal.loc[days[changed_day + 121] :], alternative.loc[days[changed_day + 121] :]
+    )
 
 
 @pytest.mark.parametrize(

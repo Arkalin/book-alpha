@@ -274,11 +274,17 @@ def load_forward_returns(
     symbols = instruments.unique()
     target = {h: np.full(len(dates), np.nan, dtype=float) for h in horizons}
     with qlib_provider(config, mode) as provider:
-        sessions = pd.DatetimeIndex([])
+        # Keep actual exchange sessions in the ICIR clock even across gaps between
+        # configured periods. Only the requested split's quotes enter its labels.
+        calendar_start = str(config.splits.train.start_date) if mode == SplitMode.TEST else start
+        exchange_calendar = pd.DatetimeIndex(provider.calendar(calendar_start, end))
+        in_split = np.zeros(len(exchange_calendar), dtype=bool)
         for split in splits:
             period = getattr(config.splits, split.value)
-            days = provider.calendar(str(period.start_date), str(period.end_date))
-            sessions = sessions.append(pd.DatetimeIndex(days))
+            in_split |= (exchange_calendar >= pd.Timestamp(period.start_date)) & (
+                exchange_calendar <= pd.Timestamp(period.end_date)
+            )
+        sessions = exchange_calendar[in_split]
         if not dates.isin(sessions).all():
             raise ValueError("Market contains dates outside the requested split")
         metadata = {
@@ -302,6 +308,6 @@ def load_forward_returns(
     labels = {}
     for h, values in target.items():
         label = pd.Series(values, index=market.index, name="open")
-        label.attrs.update(metadata, horizon=int(h))
+        label.attrs.update(metadata, horizon=int(h), exchange_calendar=tuple(exchange_calendar))
         labels[h] = label
     return labels

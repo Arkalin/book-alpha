@@ -131,24 +131,32 @@ def test_real_alpha_and_market_are_aligned(tmp_path):
         load_alpha158(cfg, mode=SplitMode.TEST)
 
 
-def test_labels_can_mature_after_dynamic_exit(tmp_path):
+@pytest.mark.parametrize("mode", [SplitMode.TRAIN, SplitMode.VALID])
+def test_labels_can_mature_after_dynamic_exit(tmp_path, mode):
     pytest.importorskip("qlib")
     cfg = make_sample(load_experiment_config("configs/ablations/full.yaml"), tmp_path).base
     path = tmp_path / "raw_market/constituents.csv"
     members = pd.read_csv(path)
     symbol = "SH600003"
-    days = pd.bdate_range(cfg.splits.train.start_date, periods=30)
+    period = getattr(cfg.splits, mode.value)
+    days = pd.bdate_range(period.start_date, period.end_date)
     members.loc[(members.universe == "csi300") & (members.instrument == symbol), "end_date"] = days[
         15
     ].strftime("%Y-%m-%d")
     members.to_csv(path, index=False)
-    prepare_qlib_dataset(cfg)
-    frame = load_market_data(cfg, mode=SplitMode.TRAIN)
+    build_providers(cfg, include_test=False)
+    frame = load_market_data(cfg, mode=mode)
     assert (days[16], symbol) not in frame.index
-    labels = load_forward_returns(cfg, mode=SplitMode.TRAIN, market=frame, horizons=(1,))
+    horizons = (1, cfg.labels.primary_horizon)
+    labels = load_forward_returns(cfg, mode=mode, market=frame, horizons=horizons)
+    combined = load_forward_returns(cfg, mode=SplitMode.EVOLUTION, horizons=horizons)
     bars = pd.read_csv(tmp_path / "raw_market/daily.csv").query("instrument == @symbol")
-    assert labels[1].index.equals(frame.index)
-    assert labels[1][(days[15], symbol)] == pytest.approx(
-        bars.open.iloc[17] / bars.open.iloc[16] - 1, abs=2e-7
-    )
-    assert np.isnan(labels[1][(days[-2], "SH600002")])
+    opens = bars.set_index(pd.to_datetime(bars.datetime)).open
+    for h in horizons:
+        assert labels[h].index.equals(frame.index)
+        pd.testing.assert_series_equal(labels[h], combined[h].loc[days[0] : days[-1]])
+        for signal in (14, 15):
+            assert labels[h].loc[(days[signal], symbol)] == pytest.approx(
+                opens.loc[days[signal + h + 1]] / opens.loc[days[signal + 1]] - 1, abs=2e-7
+            )
+        assert labels[h].loc[days[-h - 1] :].isna().all()

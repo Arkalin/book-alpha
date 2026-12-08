@@ -35,7 +35,7 @@ from bookalpha.schemas import (
 
 from .runner import run_qlib_backtest
 from .stats import compute_bh_fdr, compute_deflated_sharpe_ratio
-from .synthesis import fit_synthesis
+from .synthesis import ICIR_PROTOCOL, fit_synthesis
 
 
 def _factor(node: EvolutionNode, frame: pd.DataFrame, cfg: ExperimentConfig) -> pd.Series:
@@ -128,6 +128,17 @@ def _load_frozen(run: Path) -> tuple[RunManifest, ExperimentConfig, list[Evoluti
     return manifest, cfg, nodes
 
 
+def _test_inputs(
+    universe: str, history: pd.DataFrame, pool: Sequence[EvolutionNode], cfg: ExperimentConfig
+) -> tuple[pd.DataFrame, dict[str, pd.Series]]:
+    market = load_market_data(cfg.base, universe=universe, mode=SplitMode.TEST)
+    # A rolling factor must see its pre-Test observations at the boundary.
+    if not pool:
+        return market, {}
+    context = pd.concat([history, market])
+    return market, {n.node_id: _factor(n, context, cfg).loc[market.index] for n in pool}
+
+
 def _backtests(
     manifest: RunManifest,
     cfg: ExperimentConfig,
@@ -169,6 +180,20 @@ def _backtests(
             random_seed=cfg.base.random_seed,
         )
 
+    # Weights come from the primary pool even when only transfer results are requested.
+    primary_test = None
+    test_models = models.copy()
+    if pool:
+        with frozen_test_access():
+            primary_test = _test_inputs(primary, source, pool, cfg)
+            primary_market, primary_factors = primary_test
+            test_labels = load_forward_returns(
+                cfg.base, universe=primary, mode=SplitMode.TEST, horizons=[h], market=primary_market
+            )[h]
+            test_models[SynthesisMode.ROLLING_ICIR] = models[
+                SynthesisMode.ROLLING_ICIR
+            ].with_test_weights(primary_factors, test_labels, market=primary_market)
+
     for universe in universes:
         history = source if universe == primary else load_market_data(cfg.base, universe=universe)
         hist_factors = (
@@ -186,12 +211,13 @@ def _backtests(
                 signal, exp_id=manifest.exp_id, config=cfg, universe=universe, synthesis_mode=mode
             )
         with frozen_test_access():
-            test = load_market_data(cfg.base, universe=universe, mode=SplitMode.TEST)
-            # A rolling factor must see its pre-Test observations at the boundary.
-            context = pd.concat([history, test])
-            held_factors = {n.node_id: _factor(n, context, cfg).loc[test.index] for n in pool}
+            test, held_factors = (
+                primary_test
+                if universe == primary and primary_test is not None
+                else _test_inputs(universe, history, pool, cfg)
+            )
             held_alpha = load_alpha158(cfg.base, universe=universe, mode=SplitMode.TEST)
-            for mode, model in models.items():
+            for mode, model in test_models.items():
                 signal = model.predict(
                     {} if mode == SynthesisMode.ALPHA158_BASELINE else held_factors,
                     market=test,
@@ -260,18 +286,33 @@ def evaluate_run(run: Path, universes: Sequence[str]) -> int:
             sort_keys=True,
         ).encode()
     ).hexdigest()
+    legacy_key = key
+    if any(n.status == NodeStatus.ACCEPTED for n in nodes):
+        key = hashlib.sha256(f"{key}:{ICIR_PROTOCOL}".encode()).hexdigest()
     with closing(sqlite3.connect(run / "test_evaluation.sqlite3", timeout=1)) as db:
         db.execute("CREATE TABLE IF NOT EXISTS freeze (id INTEGER PRIMARY KEY, digest TEXT)")
         db.execute("CREATE TABLE IF NOT EXISTS reports (name TEXT PRIMARY KEY, payload TEXT)")
         with db:
             db.execute("INSERT OR IGNORE INTO freeze VALUES(1, ?)", (key,))
-            if db.execute("SELECT digest FROM freeze WHERE id=1").fetchone()[0] != key:
+            digest = db.execute("SELECT digest FROM freeze WHERE id=1").fetchone()[0]
+            if digest not in (key, legacy_key):
                 raise ValueError("This evaluation already froze a different configuration or pool")
         # Roll back partial runs on failure. A concurrent invocation cannot open the holdout.
         db.execute("BEGIN IMMEDIATE")
         with db:
             results = dict(db.execute("SELECT name, payload FROM reports"))
-            if not results:
+            if digest != key:
+                # Keep the old receipt and numbers. Replaying it may never reopen Test.
+                if not results:
+                    raise ValueError(
+                        "Incomplete receipt for fixed Test weights cannot use rolling ICIR"
+                    )
+                for name, payload in results.items():
+                    summary = BacktestSummary.model_validate_json(payload)
+                    if summary.synthesis_mode == SynthesisMode.ROLLING_ICIR:
+                        summary.metadata["icir_weight_protocol"] = "fixed_valid_end_weights"
+                        results[name] = summary.model_dump_json(indent=2)
+            elif not results:
                 # Preserve completed Test reports imported from another machine or workflow.
                 for path in (run / "backtest").glob("*.json"):
                     previous = BacktestSummary.model_validate_json(path.read_bytes())

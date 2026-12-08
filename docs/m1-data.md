@@ -54,4 +54,6 @@ assert alpha158.index.equals(market.index)
 
 每个持有期 h 以交易所日历计算 `open[t+h+1] / open[t+1] - 1`。正式诊断与回测使用 `load_forward_returns`。它为信号日的成员查询真实的入场、出场价；即使在持有期内调出股票池，只要到期仍有可用报价就保留标签。停牌、退市或缺失报价不会把分母或分子移到更远的交易日。内存工具 `compute_forward_returns` 适合合成测试，仅使用传入面板中已有的报价。Train、Valid、Test 各自最后 h+1 个交易日均无该标签。保留加载器返回的 DataFrame 元数据进行计算，其中包含切分边界及交易日历。
 
+在进化服务与终评之间核对 Valid 样本时，给 `load_forward_returns` 传入相同股票池、持有期和 Valid 行情面板。单独加载的 Valid 标签应与 Train + Valid 标签取相同 Valid 索引后的值逐行一致，包括持有期内调出的股票和分段末尾的空值。
+
 准备好行情后，基线训练、因子合成与终评的命令见[回测说明](m1-backtest.md)。

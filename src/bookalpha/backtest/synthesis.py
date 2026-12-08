@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from importlib import import_module
 from pathlib import Path
 from typing import Any
@@ -16,6 +16,7 @@ from bookalpha.schemas import SynthesisMode
 
 _LINEAR = {SynthesisMode.EQUAL_WEIGHT, SynthesisMode.ROLLING_ICIR}
 _WITH_ALPHA = {SynthesisMode.ALPHA158_BASELINE, SynthesisMode.ALPHA158_INCREMENTAL}
+ICIR_PROTOCOL = "daily_matured_primary_rank_icir"
 
 
 def _check_index(index: pd.Index) -> None:
@@ -90,16 +91,21 @@ def _neutralize(features: pd.DataFrame, market: pd.DataFrame | None, mad_n: floa
     return pd.DataFrame(result, index=features.index)
 
 
-def _rolling_weights(
-    features: pd.DataFrame, labels: pd.Series, config: BacktestConfig
+def _daily_rank_ic(
+    features: pd.DataFrame,
+    labels: pd.Series,
+    start: pd.Timestamp,
+    end: pd.Timestamp | None = None,
 ) -> pd.DataFrame:
-    window = config.synthesis.rolling_icir_window
-    lag = config.synthesis.rolling_icir_lag
-    if not 1 <= lag < window or lag < labels.attrs.get("horizon", 0) + 1:
-        raise ValueError("ICIR window must exceed a positive lag covering label maturity")
+    if not labels.index.equals(features.index):
+        raise ValueError("Misaligned labels and factors")
     dates = features.index.get_level_values("datetime")
-    calendar = pd.DatetimeIndex(labels.attrs.get("trading_calendar", dates.unique()))
-    calendar = calendar[(calendar >= dates.min()) & (calendar <= dates.max())]
+    calendar = pd.DatetimeIndex(
+        labels.attrs.get("exchange_calendar", labels.attrs.get("trading_calendar", dates.unique()))
+    )
+    calendar = calendar[calendar >= start]
+    if end is not None:
+        calendar = calendar[calendar <= end]
     if (
         not calendar.is_unique
         or not calendar.is_monotonic_increasing
@@ -115,13 +121,18 @@ def _rolling_weights(
         xy = (x * y).groupby(level="datetime").sum()
         norm = np.sqrt(x.pow(2).groupby(level=0).sum() * y.pow(2).groupby(level=0).sum())
         daily[name] = xy / norm.where(norm > 0)
-    ic = pd.DataFrame(daily, index=calendar)
+    return pd.DataFrame(daily, index=calendar)
+
+
+def _rolling_weights(ic: pd.DataFrame, window: int, lag: int, horizon: int) -> pd.DataFrame:
+    if not 1 <= lag < window or lag < horizon + 1:
+        raise ValueError("ICIR window must exceed a positive lag covering label maturity")
     # At close t the newest eligible label is t-lag. Both endpoints are inclusive.
     history = ic.shift(lag).rolling(window - lag + 1, min_periods=2)
     ratios = history.mean() / history.std().clip(lower=1e-8)
     weights = ratios.fillna(0)
     gross = weights.abs().sum(axis=1)
-    return weights.div(gross.where(gross > 0), axis=0).fillna(1 / len(features.columns))
+    return weights.div(gross.where(gross > 0), axis=0).fillna(1 / len(ic.columns))
 
 
 def _fit_tree(
@@ -165,6 +176,28 @@ class FittedSynthesis:
     booster: Any = None
     feature_importance: dict[str, float] = field(default_factory=dict)
     metadata: dict[str, Any] = field(default_factory=dict)
+    daily_ic: pd.DataFrame | None = field(default=None, repr=False)
+
+    def with_test_weights(
+        self, factors: Mapping[str, pd.Series], labels: pd.Series, *, market: pd.DataFrame
+    ) -> FittedSynthesis:
+        """Extend the primary pool's IC history for walk-forward scoring of every universe."""
+        if self.mode != SynthesisMode.ROLLING_ICIR or self.daily_ic is None:
+            raise ValueError("Only rolling ICIR has a primary-universe IC history")
+        features = _feature_frame(factors, None, self.mode)
+        if set(features.columns) != set(self.columns):
+            raise ValueError("Test factor names differ from the fitted model")
+        scores = _neutralize(features.loc[:, list(self.columns)], market, self.mad_n)
+        start = self.daily_ic.index[-1] + pd.Timedelta(days=1)
+        test_ic = _daily_rank_ic(scores, labels.replace([np.inf, -np.inf], np.nan), start)
+        ic = pd.concat([self.daily_ic, test_ic])
+        weights = _rolling_weights(
+            ic,
+            self.metadata["icir_window"],
+            self.metadata["icir_lag"],
+            labels.attrs.get("horizon", 0),
+        )
+        return replace(self, weights=weights, daily_ic=ic)
 
     def predict(
         self,
@@ -184,8 +217,9 @@ class FittedSynthesis:
                 signal = scores.mean(axis=1)
             else:
                 dates = scores.index.get_level_values("datetime")
-                # Beyond the fit calendar, carry only the last primary-universe weights.
-                weights = self.weights.reindex(dates, method="ffill")
+                if not dates.isin(self.weights.index).all():
+                    raise ValueError("Missing daily primary ICIR weights for prediction dates")
+                weights = self.weights.reindex(dates)
                 weights.index = scores.index
                 exposure = weights.abs().where(scores.notna()).sum(axis=1)
                 signal = (scores * weights).sum(axis=1) / exposure.where(exposure > 0)
@@ -233,9 +267,22 @@ def fit_synthesis(
     if mode in _LINEAR:
         if mode == SynthesisMode.ROLLING_ICIR:
             scores = _neutralize(features, market, fitted.mad_n)
-            fitted.weights = _rolling_weights(scores, labels, config)
-            fitted.metadata["icir_cold_start"] = "Equal weights until two usable historical ICs"
-            fitted.metadata["icir_freeze_date"] = str(fitted.weights.index[-1].date())
+            ic = _daily_rank_ic(
+                scores,
+                labels,
+                pd.Timestamp(splits.train.start_date),
+                pd.Timestamp(splits.valid.end_date),
+            )
+            window = config.synthesis.rolling_icir_window
+            lag = config.synthesis.rolling_icir_lag
+            fitted.daily_ic = ic
+            fitted.weights = _rolling_weights(ic, window, lag, labels.attrs.get("horizon", 0))
+            fitted.metadata.update(
+                icir_weight_protocol=ICIR_PROTOCOL,
+                icir_window=window,
+                icir_lag=lag,
+                icir_cold_start="Equal weights until two usable historical ICs",
+            )
         return fitted
 
     usable = labels.notna() & features.notna().any(axis=1)

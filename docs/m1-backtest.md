@@ -28,11 +28,15 @@ python scripts/evaluate_test.py --runs-dir runs --exp-id full-frozen --universes
 
 | 文件名中的模式 | 比较目的 |
 | --- | --- |
-| `equal_weight`、`rolling_icir` | 入池因子逐日做 MAD 去极值、行业及对数流通市值中性化和标准化。前者等权，后者根据主池已到期标签的历史 RankICIR 加权。Test 使用冻结时的权重。 |
+| `equal_weight`、`rolling_icir` | 入池因子逐日做 MAD 去极值、行业及对数流通市值中性化和标准化。前者等权，后者在 Train、Valid 和 Test 均按主股票池的历史 RankICIR 逐日加权。 |
 | `lightgbm` | 只用自研因子拟合树模型。 |
 | `alpha158_baseline`、`alpha158_incremental` | 分别使用 Alpha158、Alpha158 加自研因子。在同一股票池和同一分段比较两者的扣费后表现，结合增量模型的 `feature_importance` 及自研因子 Gain 占比查看贡献。 |
 
+以默认的 5 日标签为例，交易日 `t` 收盘时，最新可用的标签来自 `t-6` 的信号，该笔收益到 `t` 开盘才确定。滚动合成在主股票池上取信号日属于 `[t-120, t-6]` 的日度 RankIC，包含两端，计算各因子的权重。Test 初期可沿用窗口内有效的 Valid 观测，各分段末尾跨界的标签仍留空。两个股票池在同一天使用同一组主池权重，即使只评估中证 500 也遵循这条规则。
+
 没有入池因子时，各股票池只输出 Alpha158 基线。首次终评将清单、配置、进化树和股票池选择的摘要写入实验目录的 `test_evaluation.sqlite3`。运行中断后可用原参数重试。成功后重复相同命令会从数据库恢复 JSON，可用于补回丢失的报告。更改冻结内容后，同一目录会拒绝再次评估。
+
+比较不同版本的 `rolling_icir` 报告时，请查看 `metadata.icir_weight_protocol`。新终评的 `daily_matured_primary_rank_icir` 表示逐日滚动，`icir_window` 和 `icir_lag` 记录实际配置。用新版程序恢复旧版已完成的回执时，报告会标记为 `fixed_valid_end_weights`，沿用原有回测数值。旧版已锁定但尚未完成的滚动评估需要用原版本续跑。
 
 ## 解读结果
 
