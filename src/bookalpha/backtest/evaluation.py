@@ -1,0 +1,285 @@
+"""Evaluate an immutable evolution result on its primary and transfer universes."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+import tempfile
+from collections import Counter
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import closing
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from scipy.stats import norm
+
+from bookalpha.config import ExperimentConfig, load_experiment_config
+from bookalpha.data.loader import (
+    frozen_test_access,
+    load_alpha158,
+    load_forward_returns,
+    load_market_data,
+)
+from bookalpha.sandbox.runner import execute_factor_in_sandbox
+from bookalpha.schemas import (
+    BacktestSummary,
+    EvolutionNode,
+    NodeStatus,
+    RobustnessMetrics,
+    RunManifest,
+    SplitMode,
+    SynthesisMode,
+)
+
+from .runner import run_qlib_backtest
+from .stats import compute_bh_fdr, compute_deflated_sharpe_ratio
+from .synthesis import fit_synthesis
+
+
+def _factor(node: EvolutionNode, frame: pd.DataFrame, cfg: ExperimentConfig) -> pd.Series:
+    if not node.code or node.diagnosis is None:
+        raise ValueError(f"Missing evaluated code or diagnosis for {node.node_id}")
+    signal, report = execute_factor_in_sandbox(node.code, frame, config=cfg.evolution)
+    if not report.passed or signal is None or not signal.index.equals(frame.index):
+        raise ValueError(f"Frozen factor {node.node_id} failed sandbox or alignment checks")
+    return signal * node.diagnosis.signal_sign
+
+
+def _rank_ic_pvalue(factor: pd.Series, labels: pd.Series, horizon: int) -> float:
+    """Two-sided test of mean daily RankIC, with Bartlett HAC for overlapping labels."""
+    ranks = pd.concat([factor.rename("x"), labels.rename("y")], axis=1).dropna()
+    ranks = ranks.groupby(level="datetime").rank()
+    centered = ranks - ranks.groupby(level="datetime").transform("mean")
+    sums = (centered.x * centered.y).groupby(level="datetime").sum()
+    squares = centered.pow(2).groupby(level="datetime").sum()
+    # Keep holes in the session grid when computing lagged covariances.
+    series = (sums / np.sqrt(squares.x * squares.y)).reindex(
+        labels.index.get_level_values("datetime").unique().sort_values()
+    )
+    n = int(series.count())
+    if n <= horizon:
+        return 1.0
+    deviations = series - series.mean()
+    variance = float(deviations.pow(2).sum())
+    for lag in range(1, horizon):
+        variance += 2 * (1 - lag / horizon) * float((deviations * deviations.shift(lag)).sum())
+    if variance <= 0:
+        # No estimated sampling variation. Treat this as an untestable candidate for FDR.
+        return 1.0
+    return float(2 * norm.sf(abs(series.mean()) * n / np.sqrt(variance)))
+
+
+def _robustness(
+    summary: BacktestSummary,
+    nodes: Sequence[EvolutionNode],
+    evaluated: int,
+    significant: float | None,
+) -> RobustnessMetrics:
+    counts = Counter(node.status for node in nodes)
+    wealth = pd.Series([p.nav for p in summary.daily if p.split == SplitMode.TEST])
+    returns = wealth.div(wealth.shift(fill_value=1.0)) - 1
+    trials = 1 if summary.synthesis_mode == SynthesisMode.ALPHA158_BASELINE else evaluated
+    dsr = None
+    if trials and len(returns) >= 4 and returns.std() > 0:
+        standardized = (returns - returns.mean()) / returns.std(ddof=0)
+        dsr = compute_deflated_sharpe_ratio(
+            float(returns.mean() / returns.std()),
+            num_trials=trials,
+            n_obs=len(returns),
+            skewness=float(standardized.pow(3).mean()),
+            kurtosis=max(1.0, float(standardized.pow(4).mean())),
+        )
+    return RobustnessMetrics(
+        total_evaluated=evaluated,
+        accepted_count=counts[NodeStatus.ACCEPTED],
+        acceptance_rate=counts[NodeStatus.ACCEPTED] / evaluated if evaluated else 0,
+        rejected_count=counts[NodeStatus.REJECTED],
+        reverted_count=counts[NodeStatus.REVERTED],
+        abandoned_count=counts[NodeStatus.ABANDONED],
+        deflated_sharpe_ratio=dsr,
+        bh_fdr_significant_ratio=significant,
+        subperiod_metrics=summary.metadata.get("subperiod_metrics", {}),
+    )
+
+
+def _load_frozen(run: Path) -> tuple[RunManifest, ExperimentConfig, list[EvolutionNode]]:
+    manifest = RunManifest.model_validate_json((run / "manifest.json").read_bytes())
+    if manifest.exp_id != run.name or manifest.is_mock or manifest.status != "completed":
+        raise ValueError(f"{run}: final evaluation requires a completed real experiment")
+    cfg = load_experiment_config(run / "config_snapshot.yaml")
+    if not cfg.config_frozen:
+        raise ValueError("Test is sealed until the experiment snapshot sets config_frozen=true")
+    nodes = [
+        EvolutionNode.model_validate_json(line)
+        for line in (run / "evolution_tree.jsonl").read_bytes().splitlines()
+        if line.strip()
+    ]
+    if len({node.node_id for node in nodes}) != len(nodes):
+        raise ValueError("Duplicate node ID in evolution tree")
+    if sum(n.diagnosis is not None for n in nodes) != manifest.evaluated:
+        raise ValueError("Diagnosed candidate count disagrees with manifest.evaluated")
+    for n in nodes:
+        if n.status == NodeStatus.ACCEPTED and (
+            n.diagnosis is None or not n.diagnosis.gate.passed or not n.code
+        ):
+            raise ValueError(f"Accepted factor {n.node_id} has no passing diagnosis or code")
+    return manifest, cfg, nodes
+
+
+def _backtests(
+    manifest: RunManifest,
+    cfg: ExperimentConfig,
+    nodes: list[EvolutionNode],
+    universes: Sequence[str],
+) -> Iterator[BacktestSummary]:
+    primary = cfg.base.universe.primary
+    source = load_market_data(cfg.base, universe=primary)
+    h = cfg.base.labels.primary_horizon
+    labels = load_forward_returns(cfg.base, universe=primary, horizons=[h], market=source)[h]
+    valid = labels.loc[str(cfg.base.splits.valid.start_date) : str(cfg.base.splits.valid.end_date)]
+    pool = [n for n in nodes if n.status == NodeStatus.ACCEPTED]
+    factors = {}
+    pvalues = []
+    for node in nodes:
+        if node.diagnosis is None:
+            continue
+        signal = _factor(node, source, cfg)
+        pvalues.append(_rank_ic_pvalue(signal.reindex(valid.index), valid, h))
+        if node.status == NodeStatus.ACCEPTED:
+            factors[node.node_id] = signal
+    significant = (
+        sum(compute_bh_fdr(pvalues, alpha=cfg.backtest.stats.fdr_alpha)) / len(pvalues)
+        if pvalues
+        else None
+    )
+    alpha = load_alpha158(cfg.base, universe=primary)
+    modes = list(SynthesisMode) if pool else [SynthesisMode.ALPHA158_BASELINE]
+    models = {}
+    for mode in modes:
+        models[mode] = fit_synthesis(
+            {} if mode == SynthesisMode.ALPHA158_BASELINE else factors,
+            labels,
+            mode=mode,
+            config=cfg.backtest,
+            splits=cfg.base.splits,
+            market=source,
+            alpha158=alpha,
+            random_seed=cfg.base.random_seed,
+        )
+
+    for universe in universes:
+        history = source if universe == primary else load_market_data(cfg.base, universe=universe)
+        hist_factors = (
+            factors if universe == primary else {n.node_id: _factor(n, history, cfg) for n in pool}
+        )
+        hist_alpha = alpha if universe == primary else load_alpha158(cfg.base, universe=universe)
+        historical = {}
+        for mode, model in models.items():
+            signal = model.predict(
+                {} if mode == SynthesisMode.ALPHA158_BASELINE else hist_factors,
+                market=history,
+                alpha158=hist_alpha,
+            )
+            historical[mode] = run_qlib_backtest(
+                signal, exp_id=manifest.exp_id, config=cfg, universe=universe, synthesis_mode=mode
+            )
+        with frozen_test_access():
+            test = load_market_data(cfg.base, universe=universe, mode=SplitMode.TEST)
+            # A rolling factor must see its pre-Test observations at the boundary.
+            context = pd.concat([history, test])
+            held_factors = {n.node_id: _factor(n, context, cfg).loc[test.index] for n in pool}
+            held_alpha = load_alpha158(cfg.base, universe=universe, mode=SplitMode.TEST)
+            for mode, model in models.items():
+                signal = model.predict(
+                    {} if mode == SynthesisMode.ALPHA158_BASELINE else held_factors,
+                    market=test,
+                    alpha158=held_alpha,
+                )
+                held = run_qlib_backtest(
+                    signal,
+                    exp_id=manifest.exp_id,
+                    config=cfg,
+                    universe=universe,
+                    synthesis_mode=mode,
+                    split_mode=SplitMode.TEST,
+                )
+                full = historical[mode]
+                full.test = held.test
+                full.daily.extend(held.daily)
+                full.metadata.update(
+                    fit_universe=primary,
+                    bh_fdr_sample="primary Valid, all diagnosed candidates",
+                    dsr_sample="Test daily net returns; Gaussian-null trial Sharpe variance",
+                    dsr_trials=1 if mode == SynthesisMode.ALPHA158_BASELINE else manifest.evaluated,
+                    subperiod_metrics={
+                        **full.metadata.get("subperiod_metrics", {}),
+                        **held.metadata.get("subperiod_metrics", {}),
+                    },
+                    held_past_quote_coverage={
+                        **full.metadata.get("held_past_quote_coverage", {}),
+                        **held.metadata.get("held_past_quote_coverage", {}),
+                    },
+                )
+                full.robustness = _robustness(full, nodes, manifest.evaluated, significant)
+                yield BacktestSummary.model_validate(full.model_dump())
+
+
+def _publish(directory: Path, results: Mapping[str, str]) -> None:
+    directory.mkdir(exist_ok=True)
+    for name, payload in results.items():
+        with tempfile.NamedTemporaryFile(dir=directory, delete=False) as temp:
+            tmp = Path(temp.name)
+        try:
+            tmp.write_text(payload, encoding="utf-8")
+            tmp.replace(directory / name)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def evaluate_run(run: Path, universes: Sequence[str]) -> int:
+    """Lock the input specification before Test access. Replay completed results from disk."""
+    manifest, cfg, nodes = _load_frozen(run)
+    if (
+        not universes
+        or len(set(universes)) != len(universes)
+        or not set(universes).issubset(
+            [cfg.base.universe.primary, *cfg.base.universe.generalization]
+        )
+    ):
+        raise ValueError(f"Duplicate or unconfigured evaluation universe: {universes}")
+    key = hashlib.sha256(
+        json.dumps(
+            [
+                manifest.model_dump(mode="json"),
+                cfg.model_dump(mode="json"),
+                [n.model_dump(mode="json") for n in nodes],
+                sorted(universes),
+            ],
+            sort_keys=True,
+        ).encode()
+    ).hexdigest()
+    with closing(sqlite3.connect(run / "test_evaluation.sqlite3", timeout=1)) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS freeze (id INTEGER PRIMARY KEY, digest TEXT)")
+        db.execute("CREATE TABLE IF NOT EXISTS reports (name TEXT PRIMARY KEY, payload TEXT)")
+        with db:
+            db.execute("INSERT OR IGNORE INTO freeze VALUES(1, ?)", (key,))
+            if db.execute("SELECT digest FROM freeze WHERE id=1").fetchone()[0] != key:
+                raise ValueError("This evaluation already froze a different configuration or pool")
+        # Roll back partial runs on failure. A concurrent invocation cannot open the holdout.
+        db.execute("BEGIN IMMEDIATE")
+        with db:
+            results = dict(db.execute("SELECT name, payload FROM reports"))
+            if not results:
+                # Preserve completed Test reports imported from another machine or workflow.
+                for path in (run / "backtest").glob("*.json"):
+                    previous = BacktestSummary.model_validate_json(path.read_bytes())
+                    if previous.test is not None:
+                        raise ValueError(f"{path} already contains Test results without a receipt")
+                for summary in _backtests(manifest, cfg, nodes, universes):
+                    name = f"{summary.universe}_{summary.synthesis_mode.value}.json"
+                    results[name] = summary.model_dump_json(indent=2)
+                db.executemany("INSERT INTO reports VALUES(?, ?)", results.items())
+        _publish(run / "backtest", results)
+        return len(results)
