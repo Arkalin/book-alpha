@@ -81,3 +81,13 @@ def test_duplicate_candidate_rejected(tmp_path):
     tree.write_text(tree.read_text() + tree.read_text().splitlines()[0] + "\n")
     with pytest.raises(ValueError, match="duplicate nodes"):
         collect(tmp_path, True)
+
+
+def test_unpriced_api_usage_is_not_reported_as_free(tmp_path):
+    root = tmp_path / "demo"
+    shutil.copytree(RUNS / "demo", root)
+    path = root / "usage.json"
+    usage = json.loads(path.read_text())
+    usage.update(total_requests=4, total_estimated_cost_usd=0)
+    path.write_text(json.dumps(usage))
+    assert collect(tmp_path, True).tables["Experiments"][0]["total_estimated_cost_usd"] is None

@@ -158,7 +158,12 @@ def figures(out: Path, analysis: Analysis, scope: str) -> list[str]:
 
 
 def render(out: Path, analysis: Analysis, scope: str, plot: bool, pptx: bool) -> None:
-    sections = [f"# BookAlpha · {scope}", "N/A = unavailable. Ratios use decimal units."]
+    sections = [
+        f"# BookAlpha · {scope}",
+        "N/A = unavailable. Ratios use decimal units.",
+        "Usage covers recorded agent calls only, not embedding, reranking or ingestion. "
+        "An unpriced run is not a zero-cost run.",
+    ]
     slides = [
         f"# BookAlpha · {scope}",
         "## Valid evaluation budgets",
@@ -187,19 +192,34 @@ def render(out: Path, analysis: Analysis, scope: str, plot: bool, pptx: bool) ->
     for row in analysis.tables["Experiments"]:
         exp = row["run"]
         performance = [r for r in analysis.tables.get("Performance", []) if r["run"] == exp]
-        slides.extend(
-            [
-                f"## {markdown(exp)} · portfolio results",
-                md_table(
-                    [
-                        {k: r[k] for k in ("universe", "synthesis", "split", "rank_ic")}
-                        for r in performance
-                    ]
-                )
-                if performance
-                else "Backtests unavailable.",
-            ]
-        )
+        if not performance:
+            slides.extend(
+                [
+                    f"## {markdown(exp)} · portfolio results",
+                    "Backtests unavailable.",
+                ]
+            )
+        for universe, split in dict.fromkeys((r["universe"], r["split"]) for r in performance):
+            rows = [r for r in performance if (r["universe"], r["split"]) == (universe, split)]
+            slides.extend(
+                [
+                    f"## {markdown(exp)} · {markdown(universe)} · {markdown(split)}",
+                    md_table(
+                        [
+                            {
+                                k: r[k]
+                                for k in (
+                                    "synthesis",
+                                    "rank_ic",
+                                    "excess_annual_return",
+                                    "max_drawdown",
+                                )
+                            }
+                            for r in rows
+                        ]
+                    ),
+                ]
+            )
         cases = [r for r in analysis.tables["Cases"] if r["run"] == exp]
         case = next((r for r in cases if r["status"] == "ACCEPTED"), next(iter(cases), None))
         if case:

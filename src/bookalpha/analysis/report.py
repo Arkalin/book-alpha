@@ -50,6 +50,10 @@ def analyze_nodes(
     if any(n.status == NodeStatus.ACCEPTED and n.diagnosis is None for n in nodes):
         raise ValueError(f"{exp}: accepted node without diagnosis")
     counts = Counter(n.status.value for n in nodes)
+    counters = usage.model_dump(exclude={"roles", "exp_id"})
+    # v1 stores zero when the provider has not supplied any pricing.
+    if usage.total_requests and usage.total_estimated_cost_usd == 0:
+        counters["total_estimated_cost_usd"] = None
     result.tables["Experiments"].append(
         {
             "run": exp,
@@ -63,7 +67,7 @@ def analyze_nodes(
             "reverted": counts["REVERTED"],
             "abandoned": counts["ABANDONED"],
             "sandbox_failed": counts["SANDBOX_FAILED"],
-            **usage.model_dump(exclude={"roles", "exp_id"}),
+            **counters,
         }
     )
     for kind in DerivationType:
