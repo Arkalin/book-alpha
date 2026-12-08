@@ -19,6 +19,7 @@ from bookalpha.schemas import (
     AVAILABLE_FIELDS,
     DecaySymptom,
     DiagnosisReport,
+    DiagnosticEvidence,
     FitnessBreakdown,
     GateResult,
     NoveltyMetrics,
@@ -152,8 +153,11 @@ class FactorEvaluator:
             "Cost returns are daily-rebalanced t+1-open diagnostic estimates, "
             "not Qlib fills or T+1 guarantees.",
         ]
+        metric_evidence: dict[str, bool] = {}
         results = {
-            name: split_metrics(oriented.loc[frame.index], frame, safe, config, notes, name)
+            name: split_metrics(
+                oriented.loc[frame.index], frame, safe, config, notes, name, metric_evidence
+            )
             for name, (frame, safe) in split_inputs.items()
         }
         train_metrics, valid_metrics = results["train"], results["valid"]
@@ -216,18 +220,7 @@ class FactorEvaluator:
             long_excess_positive=False,
             redundancy_passed=True,
             sandbox_passed=evidence,
-            reasons=[
-                note
-                for note in notes
-                if note.startswith(
-                    (
-                        "Missing valid residual",
-                        "Missing valid ICIR",
-                        "Missing valid five-quantile",
-                        "Missing complete",
-                    )
-                )
-            ],
+            reasons=[],
         )
         report = DiagnosisReport(
             factor_id=factor_id,
@@ -241,6 +234,7 @@ class FactorEvaluator:
             fitness=fitness,
             gate=gate,
             summary=" ".join(dict.fromkeys(notes)),
+            evidence=DiagnosticEvidence(**metric_evidence, sandbox=evidence),
         )
         report.decay_symptoms = classify_decay_symptoms(report, config.evolution)
         report.fitness = compute_fitness_score(report, config.evolution)
@@ -278,7 +272,11 @@ def classify_decay_symptoms(report: DiagnosisReport, config: EvolutionConfig) ->
     spreads = [max(g.values()) - min(g.values()) for g in regimes if len(g) > 1]
     retained = (
         abs(v.style.resid_rank_ic) / abs(v.style.raw_rank_ic)
-        if abs(v.style.raw_rank_ic) > config.fitness.epsilon
+        if (
+            report.evidence is not None
+            and report.evidence.valid_residual_ic
+            and abs(v.style.raw_rank_ic) > config.fitness.epsilon
+        )
         else None
     )
     slopes = [v.temporal.rolling_60d_ic_slope, v.temporal.rolling_120d_ic_slope]
@@ -348,16 +346,31 @@ def evaluate_accept_gate(report: DiagnosisReport, config: EvolutionConfig) -> Ga
     """Apply inclusive minimums and strict pool-correlation maximum; preserve missing evidence."""
     thresholds = config.gate
     v = report.valid
-    reasons = [s for s in report.gate.reasons if s.startswith("Missing ")]
+    evidence = report.evidence or DiagnosticEvidence()
+    reasons = []
+    for available, message in (
+        (evidence.valid_primary_icir, "Missing valid ICIR variance"),
+        (evidence.valid_residual_ic, "Missing valid residual IC evidence"),
+        (
+            evidence.valid_quantile_5 or not thresholds.require_positive_long_excess,
+            "Missing valid five-quantile evidence",
+        ),
+        (evidence.sandbox, "Missing complete successful sandbox evidence"),
+    ):
+        if not available:
+            reasons.append(message)
     flags = {
         "sign_consistent": report.temporal_comparison.sign_consistent,
         "rank_ic_passed": abs(v.rank_ic) >= thresholds.min_valid_rank_ic,
-        "rank_icir_passed": abs(v.rank_icir) >= thresholds.min_valid_rank_icir,
-        "resid_rank_ic_passed": abs(v.style.resid_rank_ic) >= thresholds.min_valid_resid_rank_ic,
-        "long_excess_positive": v.distribution.long_excess_return is not None
+        "rank_icir_passed": evidence.valid_primary_icir
+        and abs(v.rank_icir) >= thresholds.min_valid_rank_icir,
+        "resid_rank_ic_passed": evidence.valid_residual_ic
+        and abs(v.style.resid_rank_ic) >= thresholds.min_valid_resid_rank_ic,
+        "long_excess_positive": evidence.valid_quantile_5
+        and v.distribution.long_excess_return is not None
         and v.distribution.long_excess_return > 0,
         "redundancy_passed": report.novelty.max_pool_corr < thresholds.max_pool_corr,
-        "sandbox_passed": report.gate.sandbox_passed,
+        "sandbox_passed": evidence.sandbox,
     }
     for name, passed in flags.items():
         optional = (

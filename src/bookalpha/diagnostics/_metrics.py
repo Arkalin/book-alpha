@@ -118,6 +118,7 @@ def _style(
     ranks: pd.Series,
     notes: list[str],
     split: str,
+    evidence: dict[str, bool],
 ) -> StyleAttributionMetrics:
     returns = frame.close / frame.close.groupby(level="instrument").shift(1) - 1
     exposures = pd.DataFrame(
@@ -129,24 +130,11 @@ def _style(
         index=frame.index,
     )
     size = np.log(frame.market_cap.where(frame.market_cap > 0))
-    residual = ops.cs_neutralize(signal, frame.industry, size, exposures)
-    # A saturated regression is not independent evidence of a residual alpha.
     covariates = pd.concat([exposures, size.rename("log_market_cap")], axis=1)
-    for positions in frame.groupby(level="datetime").indices.values():
-        x = covariates.iloc[positions]
-        y = signal.iloc[positions]
-        industry = frame.industry.iloc[positions]
-        valid = x.notna().all(axis=1) & y.notna() & industry.notna()
-        design = np.column_stack(
-            [
-                np.ones(valid.sum()),
-                x.loc[valid].to_numpy(),
-                pd.get_dummies(industry.loc[valid], dtype=float).to_numpy(),
-            ]
-        )
-        if valid.sum() < 3 or valid.sum() - np.linalg.matrix_rank(design) < 2:
-            residual.iloc[positions] = np.nan
+    # Use the same finite-row filtering, design matrix and rank as the operator library.
+    residual = ops._residual(signal, covariates, frame.industry, min_residual_dof=2)
     residual_ic = daily_corr(residual, label, rank=True)
+    evidence[split + "_residual_ic"] = len(residual_ic) >= 2
     if len(residual_ic) < 2:
         notes.append("Missing " + split + " residual IC evidence")
     exposures["log_market_cap"] = size
@@ -198,7 +186,25 @@ def turnover_cost(
     gross = []
     net = []
     one_day = labels.get(1)
+    last_return_date = None
+    if one_day is not None:
+        if not one_day.index.equals(frame.index):
+            raise ValueError("Misaligned one-day return index")
+        available = np.isfinite(one_day).groupby(level="datetime").any()
+        if available.any():
+            last_return_date = available.index[available][-1]
+            if last_return_date < frame.index.get_level_values("datetime").max():
+                notes.append(
+                    "Cost window ends at "
+                    + str(last_return_date.date())
+                    + "; trailing unavailable returns excluded before forming holdings"
+                )
+    missing_returns = last_return_date is None
+    missing_days = 0
+    estimated_fees = 0.0
     for day, values in signal.groupby(level="datetime"):
+        if last_return_date is not None and day > last_return_date:
+            break
         finite = values.replace([np.inf, -np.inf], np.nan).dropna()
         ranked = (
             finite.droplevel("datetime").sort_index().sort_values(ascending=False, kind="stable")
@@ -208,24 +214,37 @@ def turnover_cost(
         keys = weights.keys() | previous.keys()
         buys = sum(max(0, weights.get(k, 0) - previous.get(k, 0)) for k in keys)
         sells = sum(max(0, previous.get(k, 0) - weights.get(k, 0)) for k in keys)
+        fee = buys * (costs.buy_commission + costs.slippage) + sells * (
+            costs.sell_commission + costs.stamp_duty + costs.slippage
+        )
+        estimated_fees += fee
         turns.append((buys + sells) / 2)
-        if one_day is not None and not weights and previous:
-            # Missing signals move the diagnostic portfolio to cash; liquidation still costs.
+        if not weights and previous:
             gross.append(0.0)
-            net.append(-sells * (costs.sell_commission + costs.stamp_duty + costs.slippage))
-        if one_day is not None and weights:
-            realized = one_day.xs(day, level="datetime").reindex(list(weights))
-            if np.isfinite(realized).all():
+            net.append(-fee)
+        elif weights:
+            realized = (
+                one_day.xs(day, level="datetime").reindex(list(weights))
+                if one_day is not None
+                else None
+            )
+            if realized is None or not np.isfinite(realized).all():
+                missing_returns = True
+                missing_days += 1
+            else:
                 value = float(sum(weights[k] * realized.loc[k] for k in weights))
                 gross.append(value)
-                net.append(
-                    value
-                    - buys * (costs.buy_commission + costs.slippage)
-                    - sells * (costs.sell_commission + costs.stamp_duty + costs.slippage)
-                )
+                net.append(value - fee)
         previous = weights
-    annual_g, sharpe_g = _performance(gross)
-    annual_n, sharpe_n = _performance(net)
+    if missing_returns:
+        annual_g = sharpe_g = annual_n = sharpe_n = None
+        notes.append(
+            f"Cost performance unavailable: missing held returns on {missing_days} days; "
+            f"estimated trading fees {estimated_fees:.8g} retained in accounting"
+        )
+    else:
+        annual_g, sharpe_g = _performance(gross)
+        annual_n, sharpe_n = _performance(net)
     fields = ["next_open_limit_up", "next_open_limit_down", "next_open_suspended"]
     tradable = None
     if set(fields) <= set(frame.columns):
@@ -294,9 +313,11 @@ def _distribution(
     ranks: pd.Series,
     notes: list[str],
     split: str,
+    evidence: dict[str, bool],
 ) -> DistributionAsymmetryMetrics:
     q5, mono5 = _quantiles(signal, label, 5)
     q10, mono10 = _quantiles(signal, label, 10)
+    evidence[split + "_quantile_5"] = bool(q5)
     if not q5:
         notes.append("Missing " + split + " five-quantile evidence")
     if not q10:
@@ -328,13 +349,15 @@ def split_metrics(
     config: ExperimentConfig,
     notes: list[str],
     split: str,
+    evidence: dict[str, bool],
 ) -> SplitDiagnosisMetrics:
     primary = config.base.labels.primary_horizon
     ic = daily_corr(signal, labels[primary])
     ranks = daily_corr(signal, labels[primary], rank=True)
     if len(ic) < 2 or len(ranks) < 2:
         raise ValueError("Insufficient " + split + " primary-label IC observations")
-    if ranks.std(ddof=1) <= 1e-12:
+    evidence[split + "_primary_icir"] = bool(ranks.std(ddof=1) > 1e-12)
+    if not evidence[split + "_primary_icir"]:
         notes.append("Missing " + split + " ICIR variance")
     annual_ic = {str(k): float(v.mean()) for k, v in ic.groupby(ic.index.year)}
     annual_rank = {str(k): float(v.mean()) for k, v in ranks.groupby(ranks.index.year)}
@@ -375,7 +398,7 @@ def split_metrics(
         temporal=temporal,
         horizon=horizon,
         regime=_regime(ranks, market_states(frame)),
-        style=_style(signal, frame, labels[primary], ranks, notes, split),
+        style=_style(signal, frame, labels[primary], ranks, notes, split, evidence),
         turnover_cost=turnover_cost(signal, frame, labels, config, ranks, notes),
-        distribution=_distribution(signal, labels[primary], ic, ranks, notes, split),
+        distribution=_distribution(signal, labels[primary], ic, ranks, notes, split, evidence),
     )

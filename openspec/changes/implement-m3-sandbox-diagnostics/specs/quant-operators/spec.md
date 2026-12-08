@@ -103,3 +103,7 @@ Neutralization SHALL regress each date's valid signal on an intercept, industry 
 #### Scenario: Missing exposure row
 - **WHEN** a security lacks an industry, market-cap exposure or optional regressor
 - **THEN** it is excluded from that date's regression and its residual remains missing
+
+#### Scenario: An extra exposure has a different index
+- **WHEN** any exposure in a sequence has missing rows or reversed order
+- **THEN** neutralization rejects that input before concatenation can silently align it

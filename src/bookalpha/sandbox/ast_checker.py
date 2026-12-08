@@ -8,6 +8,7 @@ Code, comparison trees and history inference have explicit size/depth bounds.
 from __future__ import annotations
 
 import ast
+import time
 from dataclasses import dataclass
 from itertools import zip_longest
 from typing import Any, NoReturn
@@ -19,6 +20,8 @@ from .quant_ops import CS_OPERATORS, TS_OPERATORS
 MAX_SOURCE = 65536
 MAX_NODES = 10000
 MAX_DEPTH = 100
+MAX_ANALYSIS_STEPS = 20000
+MAX_ANALYSIS_SECONDS = 1.0
 IMPORTS = frozenset({"numpy", "pandas", "scipy.stats", "math", "bookalpha.sandbox.quant_ops"})
 MODULE_MEMBERS = {
     "numpy": frozenset(
@@ -137,12 +140,21 @@ def _max_history(values: list[_Value]) -> int | None:
 
 
 class _Policy:
-    def __init__(self, tree: ast.Module) -> None:
+    def __init__(self, tree: ast.Module, deadline: float) -> None:
         self.env: dict[str, _Value] = {}
         self.functions: dict[str, ast.FunctionDef] = {}
         self.call_stack: set[str] = set()
         self.violations: list[str] = []
         self.tree = tree
+        self.deadline = deadline
+        self.steps = 0
+
+    def spend(self) -> None:
+        self.steps += 1
+        if self.steps > MAX_ANALYSIS_STEPS:
+            raise ValueError("Static analysis work budget exceeded")
+        if time.monotonic() >= self.deadline:
+            raise ValueError("Static analysis deadline exceeded")
 
     def fail(self, node: ast.AST, message: str) -> NoReturn:
         raise ValueError(f"line {getattr(node, 'lineno', 0)}: {message}")
@@ -206,6 +218,7 @@ class _Policy:
         return 0 if history is None else history
 
     def function(self, name: str, args: list[_Value]) -> _Value:
+        self.spend()
         if name in self.call_stack:
             raise ValueError("Recursive functions are not supported")
         node = self.functions[name]
@@ -226,6 +239,7 @@ class _Policy:
     def statements(self, nodes: list[ast.stmt]) -> _Value:
         outputs = []
         for node in nodes:
+            self.spend()
             if isinstance(node, (ast.Import, ast.ImportFrom)):
                 self.import_node(node)
             elif isinstance(node, ast.Assign):
@@ -257,6 +271,7 @@ class _Policy:
         return _Value("series", _max_history(outputs))
 
     def expr(self, node: ast.AST | None) -> _Value:
+        self.spend()
         if node is None:
             return _Value()
         if isinstance(node, ast.Constant):
@@ -272,6 +287,24 @@ class _Policy:
                 return _Value("callable", literal=node.id)
             self.fail(node, "Unknown name: " + node.id)
         if isinstance(node, (ast.BinOp, ast.Compare, ast.BoolOp, ast.UnaryOp, ast.IfExp)):
+            if isinstance(node, ast.BinOp) and not isinstance(
+                node.op,
+                (
+                    ast.Add,
+                    ast.Sub,
+                    ast.Mult,
+                    ast.Div,
+                    ast.FloorDiv,
+                    ast.Mod,
+                    ast.Pow,
+                    ast.BitAnd,
+                    ast.BitOr,
+                    ast.BitXor,
+                ),
+            ):
+                self.fail(
+                    node, "Unsupported binary operator; whole-panel matrix products are forbidden"
+                )
             children = [self.expr(x) for x in ast.iter_child_nodes(node) if isinstance(x, ast.expr)]
             if (
                 isinstance(node, ast.Compare)
@@ -434,19 +467,29 @@ class _Policy:
                 self.fail(node, "Unknown index level")
             return _Value("date_key" if level_name == "datetime" else "instrument_key", history)
         if name == "groupby":
-            level = self.argument(node, "level", 10)
+            level = self.argument(node, "level", 2)
+            by = self.argument(node, "by", 0)
+            if (
+                level is not None
+                and by is not None
+                and not (isinstance(by, ast.Constant) and by.value is None)
+            ):
+                self.fail(node, "Do not combine level grouping with an unproven by mapping")
             if isinstance(level, ast.Constant) and level.value in {"datetime", "instrument"}:
                 return _Value("cs_group" if level.value == "datetime" else "ts_group", history)
-            if values and values[0].kind == "date_key":
+            grouping = self.expr(by) if by is not None else _Value()
+            if grouping.kind == "date_key":
                 return _Value("cs_group", history)
-            if (
-                values
-                and values[0].kind == "sequence"
-                and any(v.kind == "date_key" for v in values[0].literal)
-            ):
+            if grouping.kind == "sequence" and any(v.kind == "date_key" for v in grouping.literal):
                 return _Value("cs_group", history)
             self.fail(node, "Grouping must prove date-local or security-local provenance")
         if name in {"shift", "diff", "pct_change"}:
+            if name == "pct_change":
+                fill = self.argument(node, "fill_method", 1)
+                if fill is not None and not (
+                    isinstance(fill, ast.Constant) and fill.value in {None, "ffill", "pad"}
+                ):
+                    self.fail(node, "pct_change fill_method must be literal None/ffill/pad")
             period = self.argument(node, "periods", 0)
             count = 1 if period is None else _static_int(period)
             if count is None or count < 0 or obj.kind not in {"ts_series", "ts_group"}:
@@ -500,6 +543,8 @@ class _Policy:
                 self.fail(node, "Backfill is a future dependency")
             if name in {"isna", "notna", "isin"}:
                 return _Value("mask", history)
+            if obj.kind == "date_key" and name != "copy":
+                return _Value("series", history)
             return _Value("series" if obj.kind == "mask" and name != "copy" else obj.kind, history)
         self.fail(node, "Unapproved method: " + name)
         raise AssertionError("unreachable")
@@ -533,11 +578,20 @@ def _distance(a: Any, b: Any) -> int:
 
 
 def _analyze(
-    code: str, parent_code: str | None = None, source_formula_ast: str | None = None
+    code: str,
+    parent_code: str | None = None,
+    source_formula_ast: str | None = None,
+    *,
+    deadline: float | None = None,
 ) -> tuple[ASTMetrics, int]:
     metrics = ASTMetrics(passed=False, ast_nodes=0, max_depth=0, num_constants=0)
     history = 0
+    deadline = min(
+        deadline if deadline is not None else float("inf"), time.monotonic() + MAX_ANALYSIS_SECONDS
+    )
     try:
+        if time.monotonic() >= deadline:
+            raise ValueError("Static analysis deadline exceeded")
         tree = _parse(code)
         nodes = list(ast.walk(tree))
         metrics.ast_nodes = len(nodes)
@@ -562,7 +616,9 @@ def _analyze(
             except (ValueError, SyntaxError, RecursionError):
                 pass
         assert isinstance(tree, ast.Module)
-        history = _Policy(tree).check()
+        history = _Policy(tree, deadline).check()
+        if time.monotonic() >= deadline:
+            raise ValueError("Static analysis deadline exceeded")
         if metrics.constant_only_change:
             raise ValueError("Only numeric constants changed; revise the factor structure")
         metrics.passed = True

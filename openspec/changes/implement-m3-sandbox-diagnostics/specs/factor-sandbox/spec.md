@@ -47,6 +47,11 @@ The checker SHALL reject negative or unresolved shifts/differences/percentage-ch
 - **WHEN** a factor uses pointwise conditions with `where` or `mask` and approved causal operators
 - **THEN** supported causal expressions remain accepted without scalar or row-index extraction
 
+#### Scenario: Leakage occurs beyond the sampled prefix
+- **WHEN** code uses positional or keyword backward fill in pct_change, full-panel matrix multiplication, or a date key transformed to merge different dates
+- **THEN** static checking rejects it even if the leak occurs after the dynamic split or beyond the first 200 dates
+- **AND** only unchanged date keys or value-preserving copies prove date-local grouping
+
 ### Requirement: Only causal feature data reaches factor code
 
 The sandbox SHALL expose only the 13 shared causal fields, validate the panel index and primitive field values, and remove unrelated metadata before handing a private copy to the factor. It MUST NOT expose labels, auxiliary matching flags, caller-owned mutable state or API credentials.
@@ -59,6 +64,10 @@ The sandbox SHALL expose only the 13 shared causal fields, validate the panel in
 ### Requirement: Resource-bounded process execution
 
 Generated code SHALL execute only in disposable child processes with one overall wall-clock deadline, CPU limits where supported and supervised memory use. Timeout, memory exhaustion, crashes and unsupported resource supervision SHALL return a failed report and no signal. All child processes and IPC resources MUST be reaped on every outcome.
+
+#### Scenario: Small syntax tree causes excessive helper expansion
+- **WHEN** repeated helper calls expand the analyzer's work exponentially
+- **THEN** a bounded static work budget or the shared deadline stops analysis before any worker starts
 
 #### Scenario: Runaway factor computation
 - **WHEN** an accepted program exceeds the configured timeout during execution or dynamic checks
@@ -107,6 +116,10 @@ Accepted output SHALL be a real numeric Series whose index exactly matches the s
 #### Scenario: Known trailing warmup
 - **WHEN** statically supported trailing operators justify a bounded initial warmup and a nonempty mature region remains
 - **THEN** only that justified prefix is excluded from coverage and variance checks, while the returned Series retains the entire original index
+
+#### Scenario: Finite output overflows a derived statistic
+- **WHEN** finite signal values cause a daily standard deviation to become nonfinite
+- **THEN** health checking fails with finite report fields that survive JSON round-trip
 
 ### Requirement: Stable result and failure contract
 

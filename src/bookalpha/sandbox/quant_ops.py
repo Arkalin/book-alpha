@@ -341,7 +341,9 @@ def cs_group_rank(s: pd.Series, industry: pd.Series) -> pd.Series:
     return values.groupby([values.index.get_level_values("datetime"), industry]).rank(pct=True)
 
 
-def _residual(s: pd.Series, exposures: pd.DataFrame, industry: pd.Series | None) -> pd.Series:
+def _residual(
+    s: pd.Series, exposures: pd.DataFrame, industry: pd.Series | None, *, min_residual_dof: int = 0
+) -> pd.Series:
     values = _numeric(s)
     if not exposures.index.equals(values.index):
         raise ValueError("Misaligned exposure index")
@@ -361,7 +363,9 @@ def _residual(s: pd.Series, exposures: pd.DataFrame, industry: pd.Series | None)
             continue
         design = np.column_stack([np.ones(len(x)), x.to_numpy(dtype=float)])
         observed = y.loc[valid].to_numpy()
-        coefficients = np.linalg.lstsq(design, observed, rcond=None)[0]
+        coefficients, _, rank, _ = np.linalg.lstsq(design, observed, rcond=None)
+        if len(observed) - rank < min_residual_dof:
+            continue
         residual = observed - design @ coefficients
         # Remove floating-point regression noise rather than manufacturing a residual rank.
         residual[np.abs(residual) <= 1e-12 * max(1.0, float(np.max(np.abs(observed))))] = 0
@@ -380,17 +384,18 @@ def cs_neutralize(
     _aligned(values, log_mcap)
     exposures = _numeric(log_mcap).to_frame("log_mcap")
     if extra_exposures is not None:
-        extra = (
-            extra_exposures
-            if isinstance(extra_exposures, pd.DataFrame)
-            else pd.concat(list(extra_exposures), axis=1)
-            if len(extra_exposures)
-            else None
-        )
-        if extra is not None:
-            if not extra.index.equals(values.index):
+        if isinstance(extra_exposures, pd.DataFrame):
+            if not extra_exposures.index.equals(values.index):
                 raise ValueError("Misaligned exposure index")
-            exposures = pd.concat([exposures, extra], axis=1)
+            columns = [extra_exposures.iloc[:, i] for i in range(extra_exposures.shape[1])]
+        else:
+            columns = list(extra_exposures)
+        validated = []
+        for column in columns:
+            _aligned(values, column)
+            validated.append(_numeric(column))
+        if validated:
+            exposures = pd.concat([exposures, *validated], axis=1)
     return _residual(values, exposures, industry)
 
 

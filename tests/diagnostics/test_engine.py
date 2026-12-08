@@ -21,6 +21,7 @@ from bookalpha.schemas import (
     ASTMetrics,
     DecaySymptom,
     DiagnosisReport,
+    DiagnosticEvidence,
     DynamicCheckResult,
     HealthCheckResult,
     SandboxReport,
@@ -218,6 +219,9 @@ def test_cost_monotonicity_and_auxiliary_flags(experiment, market_panel):
 
 def test_gate_equalities_and_score(experiment, sample_diagnosis_report):
     report = sample_diagnosis_report
+    report.evidence = DiagnosticEvidence(
+        valid_primary_icir=True, valid_residual_ic=True, valid_quantile_5=True, sandbox=True
+    )
     cfg = experiment.evolution
     report.gate.reasons = []
     report.gate.sandbox_passed = True
@@ -245,6 +249,7 @@ def test_gate_equalities_and_score(experiment, sample_diagnosis_report):
 
 def test_all_symptoms_and_boundaries(experiment, sample_diagnosis_report):
     r = sample_diagnosis_report
+    r.evidence = DiagnosticEvidence(valid_residual_ic=True)
     t = experiment.evolution.symptom_thresholds
     r.temporal_comparison.rank_ic_retention_ratio = t.overfit_retention_min - 0.01
     r.temporal_comparison.sign_consistent = False
@@ -356,3 +361,10 @@ def test_contradictory_sandbox_evidence_is_not_accepted(experiment, evidence):
     report = evidence.model_copy(deep=True)
     report.health_check.inf_count = 1
     assert not _sandbox_evidence(report, experiment.evolution)
+
+
+def test_measured_zero_residual_can_trigger_style_drift(actual_report, experiment):
+    report = actual_report.model_copy(deep=True)
+    assert report.evidence.valid_residual_ic
+    report.valid.style.resid_rank_ic = 0
+    assert DecaySymptom.STYLE_BETA_DRIFT in classify_decay_symptoms(report, experiment.evolution)

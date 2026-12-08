@@ -71,6 +71,11 @@ The evaluator SHALL compare raw RankIC with residual RankIC after date-local ind
 - **WHEN** the trailing exposure history is incomplete
 - **THEN** affected residual observations are excluded and their unavailable coverage is recorded without future filling
 
+#### Scenario: Missing residual evidence is distinct from zero
+- **WHEN** residual IC is unavailable rather than measured as zero
+- **THEN** STYLE_BETA_DRIFT is not inferred from its placeholder and acceptance remains blocked
+- **AND** available residual IC measured as zero remains eligible for symptom classification
+
 ### Requirement: Cost and tradability metrics disclose missing inputs
 
 The evaluator SHALL report Top-N turnover and diagnostic gross/net performance using a fixed, documented alignment and fee convention when inputs permit calculation. Execution-state-dependent metrics MUST require the corresponding next-open auxiliary flags; historical day-t flags MUST NOT substitute for them. Unavailable cost or tradability metrics SHALL be null and explained.
@@ -83,6 +88,11 @@ The evaluator SHALL report Top-N turnover and diagnostic gross/net performance u
 #### Scenario: Costs reduce a fixed portfolio return
 - **WHEN** holdings and gross returns stay fixed and fees increase
 - **THEN** estimated net returns cannot increase
+
+#### Scenario: A held return is missing inside the trading window
+- **WHEN** a holding lacks its one-day label on the initial or an intermediate trading day
+- **THEN** its turnover and estimated trading fees are still accounted for
+- **AND** gross/net annual performance and Sharpe are unavailable with an explanation instead of reporting free trading
 
 ### Requirement: Distribution and long-side diagnosis
 
@@ -120,6 +130,10 @@ The evaluator SHALL use the existing configuration to generate the 15 shared sym
 #### Scenario: Missing sandbox evidence
 - **WHEN** diagnosis is requested without a sandbox report
 - **THEN** metrics can be calculated for research, but sandbox evidence is marked missing and the acceptance gate fails
+
+#### Scenario: Display text changes independently
+- **WHEN** a report summary or displayed gate reasons are translated or edited
+- **THEN** symptom and acceptance decisions remain determined by structured evidence and metrics
 
 #### Scenario: Deterministic report round-trip
 - **WHEN** identical valid inputs are evaluated twice and the report is JSON round-tripped

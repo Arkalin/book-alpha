@@ -205,8 +205,11 @@ def check_output_health(
         if aligned and isinstance(expected_index, pd.MultiIndex):
             finite = series.where(np.isfinite(values))
             groups = finite.groupby(level="datetime")
-            deviations = groups.std(ddof=0).where(groups.count() >= 2).dropna()
-            minimum = float(deviations.min()) if len(deviations) else 0.0
+            deviations = groups.std(ddof=0).loc[groups.count() >= 2]
+            if not np.isfinite(deviations.to_numpy()).all():
+                problems.append("Non-finite daily cross-sectional deviation (numeric overflow)")
+            finite_deviations = deviations.loc[np.isfinite(deviations)]
+            minimum = float(finite_deviations.min()) if len(finite_deviations) else 0.0
         if minimum <= min_cross_sectional_std:
             problems.append("No nonconstant evaluable daily cross sections")
     if coverage < min_coverage:
@@ -306,7 +309,7 @@ def run_dynamic_leakage_check(
     """Check static safety, then run bounded full/truncated/perturbed workers."""
     cfg = _default_config()
     deadline = time.monotonic() + cfg.sandbox.timeout_seconds
-    ast_metrics, history = _analyze(code)
+    ast_metrics, history = _analyze(code, deadline=deadline)
     try:
         if not ast_metrics.passed:
             raise ValueError("; ".join(ast_metrics.violations))
@@ -337,9 +340,10 @@ def execute_factor_in_sandbox(
     deadline = start + cfg.sandbox.timeout_seconds
     report = SandboxReport(passed=False, runtime_seconds=0)
     try:
-        report.ast_metrics, history = _analyze(code, parent_code)
+        report.ast_metrics, history = _analyze(code, parent_code, deadline=deadline)
         if not report.ast_metrics.passed:
-            raise _WorkerError("AST", "; ".join(report.ast_metrics.violations))
+            kind = "Timeout" if time.monotonic() >= deadline else "AST"
+            raise _WorkerError(kind, "; ".join(report.ast_metrics.violations))
         frame = prepare_frame(df)
         result = _run_worker(code, frame, cfg, deadline)
         report.dynamic_check = _dynamic(
