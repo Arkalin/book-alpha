@@ -10,7 +10,7 @@ from bookalpha.config import LLMConfig, RAGConfig
 from bookalpha.schemas import ChapterContext, ChunkMetadata, LibraryType, RetrievalResult
 
 from . import providers
-from .index import LibraryIndex, card_document, index_path
+from .index import IndexLayout, LibraryIndex, card_document
 
 
 @lru_cache(maxsize=4)
@@ -24,9 +24,9 @@ class HybridRetriever:
     def __init__(self, config: RAGConfig, llm: LLMConfig | None = None) -> None:
         self.config = config
         self.llm = llm
+        self.layout = IndexLayout(config)
 
-    def _library(self, library: LibraryType) -> LibraryIndex:
-        path = index_path(self.config, library).resolve()
+    def _library(self, path: Path) -> LibraryIndex:
         stat = path.stat()
         return _cached_index(path, stat.st_ino, stat.st_mtime_ns)
 
@@ -51,7 +51,7 @@ class HybridRetriever:
             view = "raw_chunk" if cfg.default_view == "raw_chunk" else "mechanism_card"
         if include_proxyable is None:
             include_proxyable = cfg.include_proxyable
-        db = self._library(library_type)
+        db = self._library(self.layout.published()[library_type])
         excluded = set(exclude_chapters or [])
         wanted = set(symptoms or [])
         eligible = {
@@ -115,8 +115,8 @@ class HybridRetriever:
                 result.text = result.mechanism_summary
             return result
 
-        for library in LibraryType:
-            db = self._library(library)
+        for path in self.layout.published().values():
+            db = self._library(path)
             if chunk_id in db.positions:
                 break
         else:

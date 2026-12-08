@@ -294,3 +294,60 @@ def test_interleaved_experiments_use_their_own_libraries_and_models(corpus, tmp_
             )
             with pytest.raises(KeyError):
                 services[other].get_chapter_context(hit.chunk_id)
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["versioned", "legacy"])
+def test_publication_failure_keeps_both_old_libraries_searchable(corpus, monkeypatch, legacy):
+    from shutil import copyfile
+
+    from bookalpha.rag.index import IndexLayout
+
+    pytest.importorskip("faiss")
+    pytest.importorskip("rank_bm25")
+    pytest.importorskip("jieba")
+    layout = IndexLayout(corpus)
+
+    def write_sources(version):
+        for lib in LibraryType:
+            raw = Path(getattr(corpus.libraries, f"{lib.value}_raw_dir"))
+            (raw / "same.md").write_text(f"# direct {version}\n{version} {lib.value} source")
+
+    def check_visible(version):
+        (idea,) = search_alpha_ideas("pressure")
+        (remedy,) = search_remediation(["COST_EROSION"], "cost")
+        for lib, hit in [(LibraryType.ALPHA_IDEA, idea), (LibraryType.REMEDIATION, remedy)]:
+            assert hit.chapter == f"direct {version}"
+            assert get_chapter_context(hit.chunk_id).center_chunk.text == (
+                f"{version} {lib.value} source"
+            )
+
+    write_sources("old")
+    previous = build_dual_library_indexes(corpus)
+    if legacy:
+        for lib, directory in layout.directories.items():
+            copyfile(previous[lib.value], directory / "hybrid.zip")
+        layout.pointer.unlink()
+    old_paths = layout.published()
+    check_visible("old")
+    write_sources("new")
+    attempted = {}
+
+    def fail_switch(src, dst):
+        assert dst == layout.pointer
+        attempted.update(layout.archives(Path(src).read_text()))
+        assert all(path.is_file() for path in attempted.values())
+        assert layout.published() == old_paths
+        check_visible("old")
+        raise OSError("version switch failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ingest.os, "replace", fail_switch)
+        with pytest.raises(OSError, match="version switch failed"):
+            build_dual_library_indexes(corpus)
+    assert attempted and all(not path.exists() for path in attempted.values())
+    assert layout.published() == old_paths
+    check_visible("old")
+
+    build_dual_library_indexes(corpus)
+    check_visible("new")
+    assert all(path.exists() for path in old_paths.values())

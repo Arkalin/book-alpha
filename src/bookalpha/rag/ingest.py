@@ -10,12 +10,14 @@ from collections.abc import Iterator
 from contextlib import ExitStack
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from uuid import uuid4
+from zipfile import BadZipFile, ZipFile
 
 from bookalpha.config import LLMConfig, RAGConfig
 from bookalpha.schemas import ChunkMetadata, KnowledgeCard, LibraryType
 
 from . import providers
-from .index import index_path, write_index
+from .index import IndexLayout, write_index
 from .parsing import parse_book_pdf as parse_book_pdf
 from .parsing import passages
 
@@ -114,22 +116,28 @@ def build_dual_library_indexes(
     config: RAGConfig, *, llm: LLMConfig | None = None
 ) -> dict[str, Path]:
     llm = llm or providers.settings()
-    paths = {lib.value: index_path(config, lib) for lib in LibraryType}
-    if len({path.resolve() for path in paths.values()}) != len(paths):
-        raise ValueError("Each library needs its own index directory")
-    with ExitStack() as stack:
-        staged = {}
+    layout = IndexLayout(config)
+    version = uuid4().hex
+    paths = layout.archives(version)
+    with ExitStack() as unpublished:
         total = 0
-        for library in LibraryType:
-            path = paths[library.value]
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
-                temp = Path(tmp.name)
-            stack.callback(temp.unlink, missing_ok=True)
-            total += write_index(temp, _library_records(config, library, llm), llm)
-            staged[path] = temp
+        for library, path in paths.items():
+            path.parent.mkdir(parents=True)
+            unpublished.callback(path.parent.rmdir)
+            unpublished.callback(path.unlink, missing_ok=True)
+            total += write_index(path, _library_records(config, library, llm), llm)
+            with ZipFile(path) as archive:
+                corrupt = archive.testzip()
+                if corrupt is not None:
+                    raise BadZipFile(f"Invalid index member {corrupt} in {path}")
         if not total:
             raise ValueError("No book passages found. Add a PDF or Markdown source first.")
-        for path, temp in staged.items():
-            os.replace(temp, path)
-    return paths
+
+        with NamedTemporaryFile(dir=layout.pointer.parent, delete=False) as pointer:
+            pending = Path(pointer.name)
+            unpublished.callback(pending.unlink, missing_ok=True)
+            pointer.write(version.encode("ascii"))
+        os.replace(pending, layout.pointer)
+        # Older versions can still be in use by readers that opened the previous pointer.
+        unpublished.pop_all()
+    return {lib.value: path for lib, path in paths.items()}

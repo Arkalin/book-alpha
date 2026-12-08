@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 from collections.abc import Iterator
 from pathlib import Path
@@ -16,9 +18,40 @@ from bookalpha.schemas import ChunkMetadata, KnowledgeCard, LibraryType
 from . import providers
 
 
-def index_path(config: RAGConfig, library: LibraryType) -> Path:
-    directory = getattr(config.libraries, f"{library.value}_index_dir")
-    return Path(directory) / "hybrid.zip"
+class IndexLayout:
+    """A pair of configured directories shares one atomic publication pointer."""
+
+    def __init__(self, config: RAGConfig) -> None:
+        self.directories = {
+            lib: Path(getattr(config.libraries, f"{lib.value}_index_dir")).resolve()
+            for lib in LibraryType
+        }
+        ideas = self.directories[LibraryType.ALPHA_IDEA]
+        remedies = self.directories[LibraryType.REMEDIATION]
+        if ideas == remedies:
+            raise ValueError("Each library needs its own index directory")
+        # Pairs may share one of their directories. Moving the pair together preserves its key.
+        location = (
+            os.path.relpath(remedies, ideas) if ideas.drive == remedies.drive else str(remedies)
+        )
+        pair = hashlib.sha256(os.fsencode(location)).hexdigest()[:24]
+        self.pointer = ideas / f"current-{pair}"
+
+    def archives(self, version: str) -> dict[LibraryType, Path]:
+        if not re.fullmatch(r"[0-9a-f]{32}", version):
+            raise ValueError(f"Invalid index version in {self.pointer}")
+        return {
+            lib: directory / "versions" / version / "hybrid.zip"
+            for lib, directory in self.directories.items()
+        }
+
+    def published(self) -> dict[LibraryType, Path]:
+        try:
+            version = self.pointer.read_text(encoding="ascii").strip()
+        except FileNotFoundError:
+            # Indexes built before versioned publication remain readable during migration.
+            return {lib: directory / "hybrid.zip" for lib, directory in self.directories.items()}
+        return self.archives(version)
 
 
 def tokenize(text: str) -> list[str]:
