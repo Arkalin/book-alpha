@@ -7,9 +7,10 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from itertools import chain
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from bookalpha.config import save_config_snapshot
+from bookalpha.config import load_experiment_config, save_config_snapshot
 from bookalpha.schemas import (
     AgentDecision,
     CriticDecision,
@@ -27,12 +28,17 @@ from bookalpha.schemas import (
     SplitMode,
 )
 from bookalpha.utils.diff import compute_code_diff
-from bookalpha.utils.usage import save_usage_summary
+from bookalpha.utils.usage import load_usage_summary, save_usage_summary
 
 from .memory import (
     aggregate_chapter_coverage,
     append_evolution_node,
     append_experience_entry,
+    load_chapter_coverage,
+    load_events,
+    load_evolution_tree,
+    load_experience_memory,
+    load_manifest,
     record_chapter_coverage,
     save_manifest,
     update_chapter_coverage,
@@ -45,6 +51,7 @@ from .state import (
     SeedGraphState,
     format_node_id,
     format_seed_id,
+    parse_event_seq,
     parse_seed_index,
     schedule_exploration_mode_for_seed,
 )
@@ -53,7 +60,7 @@ if TYPE_CHECKING:
     import pandas as pd
 
     from bookalpha.config import ExperimentConfig
-    from bookalpha.schemas import CriticReview, DiagnosisReport, SandboxReport
+    from bookalpha.schemas import CriticReview, DiagnosisReport, EventRecord, SandboxReport
 
 
 def _load_runtime_context(
@@ -350,6 +357,8 @@ def build_evolution_graph(
             "seed_id": run.seed_id,
             "exploration_mode": mode,
             "iteration": 0,
+            "coder_attempt": 0,
+            "sandbox_feedback_history": [],
             "hypothesis": hypothesis,
             "revision_plan": None,
             "factor_family": hypothesis.factor_family,
@@ -377,8 +386,6 @@ def build_evolution_graph(
         if review.decision == CriticDecision.APPROVE:
             return {
                 "critic_review": review,
-                "coder_attempt": 0,
-                "sandbox_feedback_history": [],
                 "last_event_id": run.emit("critic_review", "critic", node_id, NodeStatus.APPROVED),
             }
 
@@ -593,17 +600,29 @@ def build_evolution_graph(
             )
         if plan.decision == AgentDecision.ABANDON:
             update["terminal_status"] = NodeStatus.ABANDONED
+            if pending is None:
+                # Record closure even though the evaluated node has already been saved.
+                update["last_event_id"] = run.emit(
+                    "decision", "diagnostician", current.node_id, NodeStatus.ABANDONED
+                )
             return update
 
+        coder_attempt = state.get("coder_attempt", 0) if resuming else 0
         node_id = format_node_id(
-            seed_index=_seed_index(state), iteration=next_iteration, critic_attempt=critic_attempt
+            seed_index=_seed_index(state),
+            iteration=next_iteration,
+            critic_attempt=critic_attempt,
+            coder_attempt=coder_attempt,
         )
         next_state: SeedGraphState = {
             "seed_id": run.seed_id,
             "iteration": next_iteration,
             "critic_attempt": critic_attempt,
-            "coder_attempt": 0,
+            "coder_attempt": coder_attempt,
             "critic_feedback_history": feedback,
+            "sandbox_feedback_history": state.get("sandbox_feedback_history", [])
+            if resuming
+            else [],
             "parent_id": best.node_id,
             "base_node_id": best.node_id,
             "reverted_from": current.node_id if reverted else None,
@@ -724,6 +743,169 @@ def _finish_run(
     )
 
 
+def _load_resume_metadata(
+    config: ExperimentConfig, run_dir: Path, exp_id: str
+) -> tuple[RunManifest, ExperimentConfig]:
+    if not run_dir.is_dir():
+        raise FileNotFoundError(f"Cannot resume without run directory: {run_dir}")
+    snapshot_path = run_dir / "config_snapshot.yaml"
+    for path in (run_dir / "manifest.json", snapshot_path):
+        if not path.is_file():
+            raise FileNotFoundError(f"Cannot resume without {path}")
+
+    manifest = load_manifest(run_dir)
+    if manifest.exp_id != exp_id:
+        raise ValueError(f"Manifest exp_id {manifest.exp_id!r} does not match {exp_id!r}")
+    snapshot = load_experiment_config(snapshot_path)
+    for field, current, saved in (
+        ("ablation_name", config.evolution.ablation_name, snapshot.evolution.ablation_name),
+        ("splits", config.base.splits, snapshot.base.splits),
+        ("random_seed", config.base.random_seed, snapshot.base.random_seed),
+    ):
+        if current != saved:
+            raise ValueError(f"Cannot resume: {field} does not match config_snapshot.yaml")
+    if config.evolution.budget < manifest.evaluated:
+        raise ValueError(
+            f"Cannot resume: budget is below {manifest.evaluated} manifest evaluations"
+        )
+    return manifest, snapshot
+
+
+def _restore_run_progress(ctx: RuntimeContext, manifest: RunManifest) -> list[EventRecord]:
+    ctx.nodes = load_evolution_tree(ctx.run_dir)
+    ctx.evaluated = sum(node.diagnosis is not None for node in ctx.nodes)
+    if ctx.config.evolution.budget < ctx.evaluated:
+        raise ValueError(f"Cannot resume: budget is below {ctx.evaluated} persisted evaluations")
+
+    ctx.experiences = load_experience_memory(ctx.run_dir)
+    ctx.coverage = load_chapter_coverage(ctx.run_dir) or aggregate_chapter_coverage(
+        ctx.exp_id, ctx.nodes
+    )
+    usage_path = ctx.run_dir / "usage.json"
+    if usage_path.exists():
+        ctx.usage = load_usage_summary(usage_path)
+    events = load_events(ctx.run_dir)
+    ctx.event_seq = max(
+        parse_event_seq(manifest.last_event_id or "") or 0,
+        max((parse_event_seq(event.event_id) or 0 for event in events), default=0),
+    )
+    return events
+
+
+def _replace_config_snapshot(config: ExperimentConfig, snapshot_path: Path) -> None:
+    with NamedTemporaryFile(dir=snapshot_path.parent, delete=False) as stream:
+        temporary_path = Path(stream.name)
+    try:
+        save_config_snapshot(config, temporary_path)
+        temporary_path.replace(snapshot_path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
+def _rebuild_accepted_pool(ctx: RuntimeContext) -> None:
+    for node in ctx.nodes:
+        if node.status != NodeStatus.ACCEPTED:
+            continue
+        if node.code is None or node.diagnosis is None:
+            raise ValueError(f"Accepted node {node.node_id!r} is missing its code or diagnosis")
+        signal, report = ctx.services.execute_factor_in_sandbox(
+            node.code, ctx.df, config=ctx.config.evolution, parent_code=None
+        )
+        if not report.passed or signal is None:
+            raise RuntimeError(
+                f"Failed to rebuild accepted pool factor {node.node_id!r} during resume: "
+                f"{report.error_message}"
+            )
+        ctx.pool_factors[node.node_id] = (signal * node.diagnosis.signal_sign).rename(node.node_id)
+
+
+def _resume_seed_state(
+    ctx: RuntimeContext, manifest: RunManifest, events: Sequence[EventRecord]
+) -> SeedGraphState | None:
+    evolution = ctx.config.evolution
+    cursor = manifest.resume_from_node_id or _infer_resume_node_id(
+        ctx.nodes,
+        max_iter_per_seed=evolution.max_iter_per_seed,
+        evaluated=ctx.evaluated,
+        budget=evolution.budget,
+    )
+    if cursor is None or not ctx.nodes:
+        return None
+    seed_nodes = [node for node in ctx.nodes if node.seed_id == ctx.nodes[-1].seed_id]
+    cursor_index = next((i for i, node in enumerate(seed_nodes) if node.node_id == cursor), None)
+    if cursor_index is None:
+        return None
+    checkpoint = seed_nodes[cursor_index]
+    if checkpoint.status not in (NodeStatus.REFINED, NodeStatus.REVERTED):
+        return None
+    if any(
+        node.status in (NodeStatus.ACCEPTED, NodeStatus.ABANDONED)
+        for node in seed_nodes[cursor_index + 1 :]
+    ):
+        return None
+
+    evaluated_nodes = [node for node in seed_nodes if node.diagnosis is not None]
+    if not evaluated_nodes:
+        return None
+    # A node can reach disk before the manifest advances to it.
+    current = evaluated_nodes[-1]
+    if current.iteration >= evolution.max_iter_per_seed - 1 or current.status not in (
+        NodeStatus.REFINED,
+        NodeStatus.REVERTED,
+    ):
+        return None
+    if any(
+        event.node_id == current.node_id
+        and event.stage == "decision"
+        and isinstance(event.payload, NodePayload)
+        and event.payload.status == NodeStatus.ABANDONED
+        for event in events
+    ):
+        return None
+    best = max(evaluated_nodes, key=lambda node: (_fitness(node), node.iteration))
+    iteration = current.iteration + 1
+    critic_feedback: list[CriticReview] = []
+    sandbox_feedback: list[SandboxReport] = []
+    for node in seed_nodes:
+        if node.iteration != iteration:
+            continue
+        if node.status == NodeStatus.REJECTED and node.critic_review is not None:
+            critic_feedback.append(node.critic_review)
+            sandbox_feedback.clear()
+        elif node.status == NodeStatus.SANDBOX_FAILED and node.sandbox_report is not None:
+            sandbox_feedback.append(node.sandbox_report)
+    if len(sandbox_feedback) > evolution.max_coder_retries:
+        return None
+
+    seed_node_ids = {node.node_id for node in seed_nodes}
+    family = next(
+        (
+            entry.factor_family
+            for entry in reversed(ctx.experiences)
+            if entry.node_id in seed_node_ids
+        ),
+        None,
+    )
+    return {
+        "resume_mid_seed": True,
+        "seed_index": parse_seed_index(current.seed_id) or 1,
+        "seed_id": current.seed_id,
+        "iteration": iteration,
+        "critic_attempt": len(critic_feedback),
+        "critic_feedback_history": critic_feedback,
+        "coder_attempt": len(sandbox_feedback),
+        "sandbox_feedback_history": sandbox_feedback,
+        "current_node_id": current.node_id,
+        "best_node_id": best.node_id,
+        "best_fitness": _fitness(best),
+        "best_code": best.code,
+        "factor_family": family,
+        "seed_nodes": seed_nodes,
+        "seed_evaluated_delta": 0,
+        "candidate_signal_accepted": False,
+    }
+
+
 def _run_evolution_loop(
     config: ExperimentConfig,
     *,
@@ -744,24 +926,49 @@ def _run_evolution_loop(
     if budget <= 0:
         raise ValueError("Evolution budget must be positive")
     run_dir = Path(config.base.paths.runs_dir) / exp_id
+    manifest, snapshot = None, None
     if resume:
-        raise NotImplementedError("Node-level resume recovery will be implemented in Task 5.2.")
-    if run_dir.exists():
+        manifest, snapshot = _load_resume_metadata(config, run_dir, exp_id)
+        if manifest.status == "completed" and manifest.evaluated >= budget:
+            return run_dir
+    elif run_dir.exists():
         raise FileExistsError(f"Run directory already exists: {run_dir}")
 
     resolved_services = services or default_evolution_services()
     ctx = _load_runtime_context(
         config, resolved_services, exp_id=exp_id, run_dir=run_dir, on_event=on_event
     )
-    run_dir.mkdir(parents=True, exist_ok=False)
-    save_config_snapshot(config, run_dir / "config_snapshot.yaml")
+    initial_state: SeedGraphState | None = None
+    if manifest is None:
+        run_dir.mkdir(parents=True, exist_ok=False)
+    else:
+        events = _restore_run_progress(ctx, manifest)
+        if ctx.evaluated < budget:
+            _rebuild_accepted_pool(ctx)
+            initial_state = _resume_seed_state(ctx, manifest, events)
+    snapshot_path = run_dir / "config_snapshot.yaml"
+    if snapshot is None:
+        save_config_snapshot(config, snapshot_path)
+    elif budget > snapshot.evolution.budget:
+        _replace_config_snapshot(config, snapshot_path)
+    if ctx.evaluated >= budget:
+        _finish_run(ctx, status="completed")
+        return run_dir
+
+    seed_index = max((parse_seed_index(node.seed_id) or 0 for node in ctx.nodes), default=0) + 1
     start = ctx.emit_event(
-        stage="start", payload=RunPayload(status="running", budget=budget, evaluated=0)
+        stage="start",
+        payload=RunPayload(status="running", budget=budget, evaluated=ctx.evaluated),
+        message="Resuming evolution run." if resume else "",
     )
     _save_run_summaries(ctx)
-    _save_run_manifest(ctx, status="running", last_event_id=start.event_id)
+    _save_run_manifest(
+        ctx,
+        status="running",
+        last_event_id=start.event_id,
+        resume_from_node_id=initial_state.get("current_node_id") if initial_state else None,
+    )
 
-    seed_index = 1
     consecutive_non_evaluated = 0
     last_event_id = start.event_id
     try:
@@ -769,28 +976,29 @@ def _run_evolution_loop(
             config, services=resolved_services, on_event=on_event, context=ctx
         )
         while ctx.evaluated < budget:
-            initial_state: SeedGraphState = {
-                "seed_index": seed_index,
-                "seed_id": format_seed_id(seed_index),
-                "exploration_mode": schedule_exploration_mode_for_seed(
-                    seed_index,
-                    evolution.exploration_quotas,
-                    random_seed=config.base.random_seed,
-                    use_idea_rag=evolution.use_idea_rag,
-                ),
-                "resume_mid_seed": False,
-                "iteration": 0,
-                "critic_attempt": 0,
-                "coder_attempt": 0,
-                "parent_id": None,
-                "base_node_id": None,
-                "reverted_from": None,
-                "critic_feedback_history": [],
-                "sandbox_feedback_history": [],
-                "seed_nodes": [],
-                "seed_evaluated_delta": 0,
-                "candidate_signal_accepted": False,
-            }
+            if initial_state is None:
+                initial_state = {
+                    "seed_index": seed_index,
+                    "seed_id": format_seed_id(seed_index),
+                    "exploration_mode": schedule_exploration_mode_for_seed(
+                        seed_index,
+                        evolution.exploration_quotas,
+                        random_seed=config.base.random_seed,
+                        use_idea_rag=evolution.use_idea_rag,
+                    ),
+                    "resume_mid_seed": False,
+                    "iteration": 0,
+                    "critic_attempt": 0,
+                    "coder_attempt": 0,
+                    "parent_id": None,
+                    "base_node_id": None,
+                    "reverted_from": None,
+                    "critic_feedback_history": [],
+                    "sandbox_feedback_history": [],
+                    "seed_nodes": [],
+                    "seed_evaluated_delta": 0,
+                    "candidate_signal_accepted": False,
+                }
             result: SeedGraphState = graph.invoke(
                 initial_state,
                 config={"configurable": {"runtime_context": ctx, "persist_artifacts": True}},
@@ -805,15 +1013,21 @@ def _run_evolution_loop(
             _save_run_manifest(ctx, status="running", last_event_id=last_event_id)
             if consecutive_non_evaluated >= 5 and ctx.evaluated < budget:
                 break
-            seed_index += 1
+            seed_index = _seed_index(initial_state) + 1
+            initial_state = None
     except (KeyboardInterrupt, Exception) as error:
         interrupted = isinstance(error, KeyboardInterrupt)
+        seed_nodes = (
+            [node for node in ctx.nodes if node.seed_id == initial_state.get("seed_id")]
+            if initial_state is not None
+            else []
+        )
         _finish_run(
             ctx,
             status="paused" if interrupted else "failed",
             message=str(error) or type(error).__name__,
             resume_from_node_id=_infer_resume_node_id(
-                ctx.nodes,
+                seed_nodes,
                 max_iter_per_seed=evolution.max_iter_per_seed,
                 evaluated=ctx.evaluated,
                 budget=budget,
