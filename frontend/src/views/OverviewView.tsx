@@ -23,8 +23,12 @@ import {
   fmtInt,
   fmtNum,
   fmtPct,
-  fmtUsd,
 } from "../utils/format";
+import {
+  buildMonthlyExcess,
+  formatEstimatedApiCost,
+  splitBacktestDaily,
+} from "../utils/overviewMetrics";
 
 interface OverviewViewProps {
   experiments: RunManifest[];
@@ -33,74 +37,29 @@ interface OverviewViewProps {
   refreshToken: number;
 }
 
-interface MonthlyCell {
-  year: string;
-  month: number;
-  value: number;
-}
-
-function buildMonthlyExcessHeatmap(daily: DailyPoint[]): {
-  years: string[];
-  cells: MonthlyCell[];
-} {
-  const buckets = new Map<string, number>();
-  const yearSet = new Set<string>();
-
-  for (const pt of daily) {
-    const [year, monthStr] = pt.trading_date.split("-");
-    if (!year || !monthStr) continue;
-    const month = Number(monthStr);
-    yearSet.add(year);
-    const key = `${year}-${month}`;
-    buckets.set(key, (buckets.get(key) ?? 0) + pt.excess_return);
-  }
-
-  const years = Array.from(yearSet).sort();
-  const cells: MonthlyCell[] = [];
-  for (const [key, value] of buckets.entries()) {
-    const [year, monthStr] = key.split("-");
-    cells.push({ year, month: Number(monthStr), value });
-  }
-  return { years, cells };
-}
+const SPLIT_LABELS: Record<DailyPoint["split"], string> = {
+  train: "Train",
+  valid: "Valid",
+  test: "Test",
+};
 
 function computeSplitMarkAreas(
-  daily: DailyPoint[],
+  segments: ReturnType<typeof splitBacktestDaily>,
   palette: ReturnType<typeof useTheme>["palette"],
 ) {
-  const ranges: Array<{
-    split: "train" | "valid" | "test";
-    start: string;
-    end: string;
-  }> = [];
-
-  for (const pt of daily) {
-    const last = ranges[ranges.length - 1];
-    if (!last || last.split !== pt.split) {
-      ranges.push({ split: pt.split, start: pt.trading_date, end: pt.trading_date });
-    } else {
-      last.end = pt.trading_date;
-    }
-  }
-
-  const colorMap: Record<"train" | "valid" | "test", string> = {
+  const colorMap: Record<DailyPoint["split"], string> = {
     train: palette.trainArea,
     valid: palette.validArea,
     test: palette.testArea,
   };
-  const labelMap: Record<"train" | "valid" | "test", string> = {
-    train: "Train",
-    valid: "Valid",
-    test: "Test",
-  };
 
-  return ranges.map((r) => [
+  return segments.map(({ split, points }) => [
     {
-      name: labelMap[r.split],
-      xAxis: r.start,
-      itemStyle: { color: colorMap[r.split] },
+      name: SPLIT_LABELS[split],
+      xAxis: points[0].trading_date,
+      itemStyle: { color: colorMap[split] },
     },
-    { xAxis: r.end },
+    { xAxis: points[points.length - 1].trading_date },
   ]);
 }
 
@@ -208,6 +167,12 @@ export function OverviewView({
       null,
     [backtests, selectedBacktestKey],
   );
+  const segments = useMemo(() => splitBacktestDaily(activeBacktest?.daily ?? []), [activeBacktest]);
+  const monthlyExcess = useMemo(() => buildMonthlyExcess(segments), [segments]);
+  const monthRows = useMemo(
+    () => Array.from(new Set(monthlyExcess.map((c) => `${c.year} · ${SPLIT_LABELS[c.split]}`))),
+    [monthlyExcess],
+  );
 
   const ablationRows = useMemo(() => {
     const rows: Array<{
@@ -308,7 +273,7 @@ export function OverviewView({
   const navChartOption = useMemo<echarts.EChartsOption>(() => {
     const daily = activeBacktest?.daily ?? [];
     const dates = daily.map((d) => d.trading_date);
-    const markAreas = computeSplitMarkAreas(daily, palette);
+    const markAreas = computeSplitMarkAreas(segments, palette);
 
     return {
       tooltip: {
@@ -334,33 +299,35 @@ export function OverviewView({
         axisLabel: { color: palette.muted, fontSize: 11 },
         splitLine: { lineStyle: { color: palette.splitLine } },
       },
-      series: [
+      series: segments.flatMap<echarts.LineSeriesOption>(({ points }, index) => [
         {
           name: "策略净值 (NAV)",
           type: "line",
           smooth: 0.2,
-          showSymbol: daily.length <= 20,
-          data: daily.map((d) => Number(d.nav.toFixed(4))),
+          showSymbol: points.length === 1 || daily.length <= 20,
+          data: points.map((d) => [d.trading_date, Number(d.nav.toFixed(4))]),
           lineStyle: { width: 2.5, color: palette.primary },
           itemStyle: { color: palette.primary },
-          markArea: {
-            silent: true,
-            label: { color: palette.muted, fontSize: 11, position: "insideTop" },
-            data: markAreas as never,
-          },
+          markArea: index === 0
+            ? {
+                silent: true,
+                label: { color: palette.muted, fontSize: 11, position: "insideTop" },
+                data: markAreas as never,
+              }
+            : undefined,
         },
         {
           name: "基准净值 (Benchmark)",
           type: "line",
           smooth: 0.2,
-          showSymbol: false,
-          data: daily.map((d) => Number(d.benchmark_nav.toFixed(4))),
+          showSymbol: points.length === 1,
+          data: points.map((d) => [d.trading_date, Number(d.benchmark_nav.toFixed(4))]),
           lineStyle: { width: 1.8, type: "dashed", color: palette.muted },
           itemStyle: { color: palette.muted },
         },
-      ],
+      ]),
     };
-  }, [activeBacktest, palette]);
+  }, [activeBacktest, palette, segments]);
 
   const riskChartOption = useMemo<echarts.EChartsOption>(() => {
     const daily = activeBacktest?.daily ?? [];
@@ -401,16 +368,16 @@ export function OverviewView({
         },
       ],
       series: [
-        {
+        ...segments.map<echarts.LineSeriesOption>(({ points }) => ({
           name: "策略回撤",
           type: "line",
           yAxisIndex: 0,
-          showSymbol: false,
+          showSymbol: points.length === 1,
           areaStyle: { opacity: 0.22, color: palette.negative },
           lineStyle: { width: 1.8, color: palette.negative },
           itemStyle: { color: palette.negative },
-          data: daily.map((d) => Number((d.drawdown * 100).toFixed(3))),
-        },
+          data: points.map((d) => [d.trading_date, Number((d.drawdown * 100).toFixed(3))]),
+        })),
         {
           name: "日均换手",
           type: "bar",
@@ -421,19 +388,17 @@ export function OverviewView({
         },
       ],
     };
-  }, [activeBacktest, palette]);
+  }, [activeBacktest, palette, segments]);
 
   const monthlyHeatmapOption = useMemo<echarts.EChartsOption>(() => {
-    const daily = activeBacktest?.daily ?? [];
-    const { years, cells } = buildMonthlyExcessHeatmap(daily);
     const months = Array.from({ length: 12 }, (_, idx) => `${idx + 1}月`);
     const maxAbs = Math.max(
       0.005,
-      ...cells.map((c) => Math.abs(c.value)),
+      ...monthlyExcess.map((c) => Math.abs(c.value)),
     );
-    const data = cells.map((c) => [
+    const data = monthlyExcess.map((c) => [
       c.month - 1,
-      years.indexOf(c.year),
+      monthRows.indexOf(`${c.year} · ${SPLIT_LABELS[c.split]}`),
       Number((c.value * 100).toFixed(2)),
     ]);
 
@@ -446,10 +411,10 @@ export function OverviewView({
         formatter: (params: unknown) => {
           const item = params as { value: [number, number, number] };
           const [mIdx, yIdx, val] = item.value;
-          return `${years[yIdx]}年 ${months[mIdx]}<br/>月度超额收益：<b>${val}%</b>`;
+          return `${monthRows[yIdx]} ${months[mIdx]}<br/>月度超额收益：<b>${val}%</b>`;
         },
       },
-      grid: { left: 52, right: 20, top: 12, bottom: 48 },
+      grid: { left: 82, right: 20, top: 12, bottom: 48 },
       xAxis: {
         type: "category",
         data: months,
@@ -458,7 +423,7 @@ export function OverviewView({
       },
       yAxis: {
         type: "category",
-        data: years,
+        data: monthRows,
         axisLabel: { color: palette.muted, fontSize: 11 },
         splitArea: { show: true },
       },
@@ -479,6 +444,7 @@ export function OverviewView({
         {
           type: "heatmap",
           data,
+          labelLayout: { hideOverlap: true },
           label: {
             show: true,
             fontSize: 10,
@@ -491,7 +457,7 @@ export function OverviewView({
         },
       ],
     };
-  }, [activeBacktest, palette]);
+  }, [monthlyExcess, monthRows, palette]);
 
   const derivationChartOption = useMemo<echarts.EChartsOption>(() => {
     const keys: DerivationType[] = [
@@ -731,7 +697,10 @@ export function OverviewView({
           </div>
           <div className="mt-2 flex items-baseline gap-2">
             <span className="text-2xl font-bold font-mono">
-              {fmtUsd(currentOverview?.usage.total_estimated_cost_usd ?? 0)}
+              {formatEstimatedApiCost(
+                currentOverview?.usage.total_estimated_cost_usd,
+                currentOverview?.usage.total_requests,
+              )}
             </span>
             <span className="text-xs" style={{ color: "var(--text-muted)" }}>
               {fmtInt(currentOverview?.usage.total_requests ?? 0)} 次请求
@@ -914,7 +883,7 @@ export function OverviewView({
               三段净值、回撤与月度超额收益 — <span className="font-mono">{selectedExpId}</span>
             </h2>
             <p className="text-xs" style={{ color: "var(--text-muted)" }}>
-              阴影区间标注 Train / Valid / Test 物理切分；若 Test 尚未解封，仅展示 Train + Valid
+              各段独立起算，不跨段连线；若 Test 尚未解封，仅展示 Train + Valid
             </p>
           </div>
           {backtests.length > 0 && (
@@ -975,7 +944,10 @@ export function OverviewView({
                 <h3 className="mb-1 text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
                   月度超额收益热力图
                 </h3>
-                <EChart option={monthlyHeatmapOption} height={210} />
+                <EChart
+                  option={monthlyHeatmapOption}
+                  height={Math.max(210, 64 + monthRows.length * 20)}
+                />
               </div>
               <div
                 className="rounded-xl border p-4 text-xs"
@@ -1063,7 +1035,7 @@ export function OverviewView({
         <section className="card-panel p-5">
           <h2 className="text-sm font-semibold">书籍章节覆盖度与角色 Token 消耗</h2>
           <p className="mb-3 text-xs" style={{ color: "var(--text-muted)" }}>
-            软性章节覆盖度仅作去扎堆提示；下方如实统计各角色 API 请求与费用
+            软性章节覆盖度仅作去扎堆提示；API 费用标为 N/A 表示没有可用的费用估算。
           </p>
 
           {coverage && coverage.entries.length > 0 ? (
@@ -1108,7 +1080,9 @@ export function OverviewView({
                         <td className="py-1.5 text-right">
                           {fmtInt(r.input_tokens)} / {fmtInt(r.output_tokens)}
                         </td>
-                        <td className="py-1.5 text-right">{fmtUsd(r.estimated_cost_usd)}</td>
+                        <td className="py-1.5 text-right">
+                          {formatEstimatedApiCost(r.estimated_cost_usd, r.requests)}
+                        </td>
                       </tr>
                     ))}
                   </tbody>
