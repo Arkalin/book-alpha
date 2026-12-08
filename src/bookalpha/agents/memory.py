@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from math import isnan
@@ -27,6 +28,10 @@ from bookalpha.schemas import (
 
 _ModelT = TypeVar("_ModelT", bound=BaseModel)
 _ChapterKey = tuple[LibraryType, str, str]
+_SYMPTOM_LABELS = re.compile(
+    r"\b(?:" + "|".join(re.escape(symptom.value) for symptom in DecaySymptom) + r")\b",
+    re.IGNORECASE,
+)
 
 
 def _validated_json(record: BaseModel, *, indent: int | None = None) -> str:
@@ -39,7 +44,11 @@ def _validated_json(record: BaseModel, *, indent: int | None = None) -> str:
 def _append_jsonl(path: Path, record: BaseModel) -> None:
     line = (_validated_json(record) + "\n").encode("utf-8")
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("ab") as stream:
+    with path.open("a+b") as stream:
+        if stream.seek(0, os.SEEK_END) > 0:
+            stream.seek(-1, os.SEEK_END)
+            if stream.read(1) != b"\n":
+                line = b"\n" + line
         stream.write(line)
         stream.flush()
         os.fsync(stream.fileno())
@@ -48,7 +57,7 @@ def _append_jsonl(path: Path, record: BaseModel) -> None:
 def _load_jsonl(path: Path, model: type[_ModelT]) -> list[_ModelT]:
     try:
         with path.open("rb") as stream:
-            return [model.model_validate_json(line) for line in stream]
+            return [model.model_validate_json(line) for line in stream if line.strip()]
     except FileNotFoundError:
         return []
 
@@ -124,13 +133,13 @@ def select_relevant_experiences(
     top_k: int = 5,
     mask_symptoms: bool = False,
 ) -> list[ExperienceEntry]:
-    """Rank by relevance and use write order to break ties."""
+    """Rank by relevance, then creation time when available, then write order."""
     if top_k <= 0 or not entries:
         return []
 
     requested_symptoms = set() if mask_symptoms else set(decay_symptoms)
 
-    def rank(indexed_entry: tuple[int, ExperienceEntry]) -> tuple[float, int]:
+    def rank(indexed_entry: tuple[int, ExperienceEntry]) -> tuple[float, float, int]:
         index, entry = indexed_entry
         score = 4.0 if factor_family is not None and entry.factor_family == factor_family else 0.0
         if requested_symptoms:
@@ -140,11 +149,25 @@ def select_relevant_experiences(
             score += 3.0 * overlap + 2.0 * jaccard
         if not isnan(entry.delta_fitness):
             score += min(abs(entry.delta_fitness), 2.0)
-        return score, index
+
+        created_at = entry.created_at
+        if created_at is None:
+            return score, float("-inf"), index
+        if created_at.utcoffset() is None:
+            created_at = created_at.replace(tzinfo=UTC)
+        return score, created_at.timestamp(), index
 
     selected = [entry for _, entry in sorted(enumerate(entries), key=rank, reverse=True)[:top_k]]
     if mask_symptoms:
-        return [entry.model_copy(update={"decay_symptoms": []}) for entry in selected]
+        return [
+            entry.model_copy(
+                update={
+                    "decay_symptoms": [],
+                    "lesson": _SYMPTOM_LABELS.sub("[masked_symptom]", entry.lesson),
+                }
+            )
+            for entry in selected
+        ]
     return selected
 
 
@@ -210,9 +233,11 @@ def aggregate_chapter_coverage(
         for claim in node.source_claim:
             library_type = libraries.get(claim.chunk_id)
             if library_type is None:
-                library_type = LibraryType.ALPHA_IDEA
-                if node.iteration > 0 and claim.chunk_id.startswith("remedy"):
-                    library_type = LibraryType.REMEDIATION
+                library_type = (
+                    LibraryType.REMEDIATION
+                    if claim.chunk_id.startswith("remedy")
+                    else LibraryType.ALPHA_IDEA
+                )
             chapter = (claim.chapter or "").strip() or "General"
             chapters.add((library_type, claim.book, chapter))
         for key in chapters:

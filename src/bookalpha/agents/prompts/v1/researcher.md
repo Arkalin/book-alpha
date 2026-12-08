@@ -25,4 +25,4 @@
 - `factor_family` 填一个 `FactorFamily` 枚举值。
 - `derivation_type` 填一个 `DerivationType` 枚举值。
 - `source_claim` 填 `SourceClaim` 对象数组。除 `derivation_type == "first_principles"` 外，数组必须非空。每项包含 `chunk_id`（检索返回的片段 ID）、`book`（书名）、`page`（大于等于 1 的整数）、`summary`（忠实概括原书机制）和 `chapter`（章节名，未知时为 `null`）。将自主推导写入 `creative_extension`。
-- `creative_extension` 填 `CreativeExtension` 对象，包含 `delta_from_source`（相对原文的实质改动或自主推导起点）、`proxy_mapping`（原输入到日频代理的映射和依据，无代理时为 `null`）、`economic_mechanism`（信号在 A 股成立的逻辑）、`formula_latex`（LaTeX 公式字符串）和 `expected_failure_modes`（预期失效环境的字符串数组）。
+- `creative_extension` 填 `CreativeExtension` 对象，包含 `delta_from_source`（相对原文的实质改动或自主推导起点）、`proxy_mapping`、`economic_mechanism`（信号在 A 股成立的逻辑）、`formula_latex`（LaTeX 公式字符串）和 `expected_failure_modes`（预期失效环境的字符串数组）。`proxy_mapping` 仅接受单个 JSON 字符串或 `null`。有代理时在字符串中说明原输入到日频代理的映射和依据，无代理时填 `null`。

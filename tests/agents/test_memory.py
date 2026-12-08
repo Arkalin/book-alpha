@@ -2,7 +2,7 @@
 
 import os
 from collections.abc import Callable, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import TypeVar
 
@@ -31,6 +31,7 @@ CHECKPOINT_TIME = datetime(2024, 1, 1, tzinfo=UTC)
 _RecordT = TypeVar("_RecordT", bound=BaseModel)
 
 
+@pytest.mark.parametrize("unterminated", [False, True], ids=["terminated", "unterminated"])
 @pytest.mark.parametrize(
     ("filename", "append", "load", "model", "id_field"),
     [
@@ -59,6 +60,7 @@ def test_jsonl_append_and_load_in_write_order(
     load: Callable[[str | Path], list[_RecordT]],
     model: type[_RecordT],
     id_field: str,
+    unterminated: bool,
 ) -> None:
     run_dir = tmp_path / "new" / "run"
     path = run_dir / filename
@@ -83,6 +85,8 @@ def test_jsonl_append_and_load_in_write_order(
     append(str(run_dir), first)
     first_line = (first.model_dump_json() + "\n").encode("utf-8")
     assert path.read_bytes() == first_line
+    if unterminated:
+        path.write_bytes(first_line.removesuffix(b"\n"))
     append(run_dir, second)
     both_lines = first_line + (second.model_dump_json() + "\n").encode("utf-8")
     assert path.read_bytes() == both_lines
@@ -94,6 +98,11 @@ def test_jsonl_append_and_load_in_write_order(
     assert path.read_bytes() == both_lines
     assert synced_contents == [first_line, both_lines]
 
+    path.write_bytes(b"\n \t\r\n" + both_lines + b"\t ")
+    assert load(run_dir) == [first, second]
+    path.write_bytes(both_lines + b"\n{invalid}\n")
+    with pytest.raises(ValidationError, match="Invalid JSON"):
+        load(run_dir)
     path.write_bytes(both_lines + b"{}\n")
     with pytest.raises(ValidationError):
         load(run_dir)
@@ -228,6 +237,7 @@ def _experience(
     factor_family: FactorFamily = FactorFamily.REVERSAL,
     symptoms: Sequence[DecaySymptom] = (),
     delta: float = 0.0,
+    created_at: datetime | None = None,
 ) -> ExperienceEntry:
     return ExperienceEntry(
         entry_id=entry_id,
@@ -238,6 +248,7 @@ def _experience(
         delta_fitness=delta,
         outcome=NodeStatus.REFINED,
         lesson="Consider scaling.",
+        created_at=created_at,
     )
 
 
@@ -264,7 +275,7 @@ def test_experience_ranking_uses_overlap_and_jaccard() -> None:
     ) == [exact, noisy, partial]
 
 
-def test_experience_ranking_uses_capped_absolute_fitness_and_recency() -> None:
+def test_experience_ranking_uses_capped_absolute_fitness_and_write_order() -> None:
     largest = _experience("largest", delta=-9.0)
     newest_capped = _experience("newest-capped", delta=2.0)
     loss = _experience("loss", delta=-1.5)
@@ -274,6 +285,18 @@ def test_experience_ranking_uses_capped_absolute_fitness_and_recency() -> None:
     assert memory.select_relevant_experiences(entries, top_k=0) == []
     assert memory.select_relevant_experiences(entries, top_k=-1) == []
     assert memory.select_relevant_experiences([]) == []
+
+
+def test_experience_ranking_prefers_creation_time_for_equal_scores() -> None:
+    newer = _experience("newer", created_at=CHECKPOINT_TIME)
+    same_time = _experience("same-time", created_at=datetime(2024, 1, 1))
+    older = _experience(
+        "older", created_at=datetime(2024, 1, 1, 1, tzinfo=timezone(timedelta(hours=2)))
+    )
+    undated = _experience("undated")
+
+    entries = [newer, same_time, older, undated]
+    assert memory.select_relevant_experiences(entries) == [same_time, newer, older, undated]
 
 
 def test_mask_symptoms_ignores_them_in_ranking_and_returns_independent_copies() -> None:
@@ -294,6 +317,19 @@ def test_mask_symptoms_ignores_them_in_ranking_and_returns_independent_copies() 
         entry.decay_symptoms.append(DecaySymptom.TEMPORAL_DECAY)
     assert older.decay_symptoms == [DecaySymptom.SIGN_FLIP]
     assert newer.decay_symptoms == [DecaySymptom.COST_EROSION]
+
+
+@pytest.mark.parametrize("symptom", list(DecaySymptom))
+def test_mask_symptoms_redacts_only_standalone_lesson_labels(symptom: DecaySymptom) -> None:
+    label = symptom.value
+    embedded = f"X_{label} and {label}_SUFFIX"
+    lesson = f"Saw {label.lower()} ({label}), keep {embedded}."
+    original = _experience("entry").model_copy(update={"lesson": lesson})
+
+    [selected] = memory.select_relevant_experiences([original], mask_symptoms=True)
+
+    assert selected.lesson == f"Saw [masked_symptom] ([masked_symptom]), keep {embedded}."
+    assert original.lesson == lesson
 
 
 def _coverage_rows(
@@ -412,9 +448,9 @@ def test_aggregate_chapter_coverage_deduplicates_claims_and_resolves_libraries()
     assert coverage.updated_at == CHECKPOINT_TIME
     assert _coverage_rows(coverage) == [
         (idea, "Notes", "General", 1, 1, 1.0),
-        (idea, "Notes", "Initial", 1, 1, 1.0),
         (idea, "Notes", "Mapped", 1, 1, 1.0),
         (idea, "Notes", "Shared", 2, 1, 0.5),
+        (remedy, "Notes", "Initial", 1, 1, 1.0),
         (remedy, "Notes", "Shared", 2, 1, 0.5),
     ]
 
