@@ -139,3 +139,21 @@ def test_every_temporal_operator_is_prefix_invariant(name):
     changed = s.copy()
     changed.iloc[10:] *= 100
     assert np.allclose(call(changed).loc[prefix.index], original.loc[prefix.index], equal_nan=True)
+
+
+def test_five_observed_rows_are_not_five_non_suspended_sessions():
+    close = panel(list(range(1, 67)))
+    dates = close.index.get_level_values("datetime").unique()
+    close = close.drop((dates[59], "A"))  # A was not a universe member on this day.
+    active = pd.Series(True, index=close.index)
+    active.loc[(dates[60], "A")] = False
+    active.loc[(dates[62], "A")] = False
+    location = (dates[64], "A")
+    # Trusted reference for a different clock, not a supported generated-code operation.
+    non_suspended_delay = close.loc[active].groupby(level="instrument").shift(5)
+    observed_delay = q.ts_delay(close, 5)
+    assert non_suspended_delay.loc[location] == close.loc[(dates[56], "A")]
+    assert observed_delay.loc[location] == close.loc[(dates[58], "A")]
+    masked_delay = q.ts_delay(close.where(active), 5)
+    pd.testing.assert_index_equal(masked_delay.index, close.index)
+    assert masked_delay.loc[location] == observed_delay.loc[location]

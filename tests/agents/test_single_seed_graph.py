@@ -550,6 +550,9 @@ def test_sandbox_repair_and_exhaustion(offline: OfflineSeed, exhausted: bool) ->
     assert first.sandbox_report is not None and first.sandbox_report.error_type == "Lookahead"
     prompt = offline.clients["coder"].complete_text.call_args.kwargs["user_prompt"]
     assert "Sandbox feedback from attempt 1" in prompt and "Lookahead" in prompt
+    first_prompt = offline.clients["coder"].complete_text.call_args_list[0].kwargs["user_prompt"]
+    assert "Previous failed code" not in first_prompt
+    assert json.loads(prompt.split("Previous failed code", 1)[1].split("\n", 1)[1]) == first.code
     terminal = NodeStatus.SANDBOX_FAILED if exhausted else NodeStatus.ACCEPTED
     assert second.status == state["terminal_status"] == terminal
     assert offline.ctx.evaluated == int(not exhausted)
@@ -558,6 +561,127 @@ def test_sandbox_repair_and_exhaustion(offline: OfflineSeed, exhausted: bool) ->
     failed_event = offline.events[4]
     assert failed_event.payload == NodePayload(status=NodeStatus.SANDBOX_FAILED, evaluated=0)
     offline.assert_artifacts()
+
+
+@pytest.mark.parametrize("scenario", ["resumption", "peer-count", "citation"])
+def test_critic_sends_event_proposal_back_for_grounded_dense_rewrite(
+    offline: OfflineSeed,
+    scenario: str,
+) -> None:
+    (card,) = rag.search_alpha_ideas("price pressure")
+    old_context = rag.get_chapter_context(card.chunk_id)
+    passage = "Price limits can temporarily slow price discovery."
+    old_context = old_context.model_copy(
+        update={
+            "page": 168,
+            "center_chunk": old_context.center_chunk.model_copy(
+                update={"page": 168, "text": passage}
+            ),
+        }
+    )
+    card = card.model_copy(update={"page": 168})
+    new_card = card.model_copy(update={"chunk_id": "dense-rewrite", "page": 169})
+    new_context = old_context.model_copy(
+        update={
+            "chunk_id": new_card.chunk_id,
+            "page": new_card.page,
+            "center_chunk": old_context.center_chunk.model_copy(
+                update={
+                    "chunk_id": new_card.chunk_id,
+                    "page": new_card.page,
+                }
+            ),
+        }
+    )
+    seek = Mock(side_effect=[[card], [new_card]])
+    lookup = Mock(side_effect=[old_context, new_context])
+    offline.ctx.services.search_alpha_ideas = seek
+    offline.ctx.services.get_chapter_context = lookup
+    hypothesis = _hypothesis()
+    claim = hypothesis.source_claim[0].model_copy(
+        update={
+            "page": card.page,
+            "summary": "Price limits and suspensions slow discovery."
+            if scenario == "citation"
+            else passage,
+        }
+    )
+    event_formula = "resumption after 1 to 5 suspended days, otherwise missing"
+    if scenario != "resumption":
+        event_formula = "resumption residual against a median of at least 10 other peers"
+    old = hypothesis.model_copy(
+        update={
+            "source_claim": [claim],
+            "creative_extension": hypothesis.creative_extension.model_copy(
+                update={"formula_latex": event_formula}
+            ),
+        }
+    )
+    new = hypothesis.model_copy(
+        update={
+            "source_claim": [
+                claim.model_copy(
+                    update={
+                        "chunk_id": new_card.chunk_id,
+                        "page": new_card.page,
+                        "summary": passage,
+                    }
+                )
+            ],
+            "creative_extension": hypothesis.creative_extension.model_copy(
+                update={
+                    "delta_from_source": "Use suspension only as an analogy for price pressure.",
+                    "formula_latex": "close - vwap",
+                }
+            ),
+        }
+    )
+
+    proposals = iter([old, new])
+
+    def research(*, tools: Sequence[ToolSpec], **kwargs: Any) -> HypothesisSpec:
+        _retrieve_idea(tools)
+        return next(proposals)
+
+    rejection = _review(CriticDecision.REJECT).model_copy(
+        update={
+            "reject_reason_category": RejectReasonCategory.CITATION_HALLUCINATION
+            if scenario == "citation"
+            else RejectReasonCategory.LOGIC_FLAW,
+            "grounding_feedback": "Do not attribute suspensions to this passage."
+            if scenario == "citation"
+            else "The cited passage supports price discovery.",
+            "extension_feedback": "Preserve the original meaning."
+            if scenario == "citation"
+            else f"Too sparse and requires an event loop: {event_formula}.",
+            "actionable_suggestions": ["Rewrite with dense daily price pressure."],
+        }
+    )
+    offline.script()
+    offline.clients["researcher"].complete_structured.side_effect = research
+    offline.clients["critic"].complete_structured.side_effect = [
+        rejection,
+        _review(CriticDecision.APPROVE),
+    ]
+    state = offline.run()
+    first, rewritten = offline.ctx.nodes
+    assert first.status == NodeStatus.REJECTED and first.critic_review == rejection
+    assert first.code is None and first.diagnosis is None
+    assert rewritten.critic_review.decision == CriticDecision.APPROVE
+    assert state["seed_evaluated_delta"] == offline.ctx.evaluated == 1
+    offline.evaluator.evaluate.assert_called_once()
+    offline.sandbox.assert_called_once()
+    assert seek.call_count == 2
+    assert lookup.call_args_list == [
+        call(card.chunk_id, window=1, include_raw_formula=True),
+        call(new_card.chunk_id, window=1, include_raw_formula=True),
+    ]
+    assert _role_context(offline.clients["researcher"], 1)["prior_critic_feedback"] == [
+        rejection.model_dump(mode="json")
+    ]
+    prompt = offline.clients["coder"].complete_text.call_args.kwargs["user_prompt"]
+    assert event_formula not in prompt and new.model_dump_json(indent=2) in prompt
+    assert "Previous failed code" not in prompt
 
 
 def test_passed_sandbox_without_signal_is_retried(offline: OfflineSeed) -> None:
@@ -787,6 +911,100 @@ def test_mid_seed_resume_enters_diagnostician_from_persisted_nodes(
     assert ctx.nodes[-1].parent_id == ctx.nodes[-1].base_node_id == first.node_id
     assert ctx.nodes[-1].reverted_from == (_node_id(1) if reverted else None)
     offline.assert_artifacts()
+
+
+@pytest.mark.parametrize(
+    "prior_attempt",
+    ["exact", "seed", "critic", "iteration", "retry", "status", "code", "report"],
+)
+def test_resumed_coder_uses_only_exact_failed_child_and_keeps_revert_parent(
+    offline: OfflineSeed,
+    sample_diagnosis_report: DiagnosisReport,
+    prior_attempt: str,
+) -> None:
+    ctx = offline.ctx
+    hypothesis = _hypothesis()
+    best = EvolutionNode(
+        node_id=_node_id(),
+        seed_id=SEED_ID,
+        derivation_type=hypothesis.derivation_type,
+        creative_extension=hypothesis.creative_extension,
+        code=factors.SPREAD,
+        diagnosis=sample_diagnosis_report,
+        fitness_score=0.05,
+        action=AgentDecision.REFINE,
+        status=NodeStatus.REFINED,
+    )
+    degraded = best.model_copy(
+        update={
+            "node_id": _node_id(1),
+            "iteration": 1,
+            "status": NodeStatus.REVERTED,
+            "code": factors.SCALED,
+            "fitness_score": 0.01,
+        }
+    )
+    failed = EvolutionNode(
+        node_id=format_node_id(
+            seed_index=2 if prior_attempt == "seed" else 1,
+            iteration=1 if prior_attempt == "iteration" else 2,
+            critic_attempt=0 if prior_attempt == "critic" else 1,
+            coder_attempt=2 if prior_attempt == "retry" else 0,
+        ),
+        seed_id=format_seed_id(2) if prior_attempt == "seed" else SEED_ID,
+        iteration=1 if prior_attempt == "iteration" else 2,
+        derivation_type=hypothesis.derivation_type,
+        creative_extension=hypothesis.creative_extension,
+        status=NodeStatus.REJECTED if prior_attempt == "status" else NodeStatus.SANDBOX_FAILED,
+        code=None if prior_attempt == "code" else factors.LOOKAHEAD,
+        sandbox_report=None
+        if prior_attempt == "report"
+        else SandboxReport(
+            passed=False,
+            runtime_seconds=0,
+            error_type="AST",
+            error_message="Persisted failure",
+        ),
+    )
+    for node in (best, degraded, failed):
+        append_evolution_node(ctx.run_dir, node)
+    ctx.nodes = load_evolution_tree(ctx.run_dir)
+    ctx.evaluated = 2
+    offline.script(research_attempts=0, plans=(_plan(),))
+    state = offline.run(
+        {
+            **INITIAL,
+            "iteration": 2,
+            "critic_attempt": 1,
+            "coder_attempt": 1,
+            "resume_mid_seed": True,
+            "current_node_id": degraded.node_id,
+            "best_node_id": best.node_id,
+            "code": "# Stale state code\n" + factors.LOOKAHEAD,
+            "seed_nodes": [best, degraded],
+        }
+    )
+    prompt = offline.clients["coder"].complete_text.call_args.kwargs["user_prompt"]
+    assert f"Parent code\n{best.code}" in prompt and "Stale state code" not in prompt
+    if prior_attempt == "exact":
+        assert "Persisted failure" in prompt
+        assert json.loads(prompt.split("Previous failed code", 1)[1].split("\n", 1)[1]) == (
+            factors.LOOKAHEAD
+        )
+    else:
+        assert "Previous failed code" not in prompt and "Persisted failure" not in prompt
+    assert state["terminal_status"] == NodeStatus.ACCEPTED
+    node = ctx.nodes[-1]
+    assert node.node_id == _node_id(2, critic=1, coder=1)
+    assert node.parent_id == node.base_node_id == best.node_id
+    assert node.reverted_from == degraded.node_id
+    assert node.code_diff == compute_code_diff(
+        factors.SPREAD,
+        factors.SCALED,
+        fromfile=f"{best.node_id}.py",
+        tofile=f"{node.node_id}.py",
+    )
+    assert offline.sandbox.call_args.kwargs["parent_code"] == factors.SPREAD
 
 
 @pytest.mark.parametrize("limit", ["iteration", "budget", "diagnostician", "illegal_accept"])

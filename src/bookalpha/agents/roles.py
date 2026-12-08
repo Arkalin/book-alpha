@@ -223,6 +223,15 @@ def _json(data: Any) -> str:
     return json.dumps(data, ensure_ascii=False, indent=2)
 
 
+def _sandbox_requirements(config: EvolutionConfig) -> dict[str, float | int]:
+    opts = config.sandbox
+    return {
+        "min_coverage": opts.min_coverage,
+        "min_cross_sectional_std": opts.min_cross_sectional_std,
+        "timeout_seconds": opts.timeout_seconds,
+    }
+
+
 def _experience_context(
     experiences: Sequence[ExperienceEntry], *, mask_symptoms: bool
 ) -> list[dict[str, Any]]:
@@ -252,6 +261,7 @@ def run_researcher(
     context: dict[str, object] = {
         "exploration_mode": exploration_mode if config.use_idea_rag else "first_principles",
         "pool_factor_ids": list(pool_factor_ids),
+        "sandbox_requirements": _sandbox_requirements(config),
         "experiences": _experience_context(selected, mask_symptoms=mask_symptoms),
         "prior_critic_feedback": [
             review.model_dump(mode="json") for review in prior_critic_feedback
@@ -366,7 +376,10 @@ def run_critic(
         proposal = proposal.model_copy(
             update={"derivation_type": DerivationType.FIRST_PRINCIPLES, "source_claim": []}
         )
-    parts = [f"Proposal ({type(proposal).__name__})\n{proposal.model_dump_json(indent=2)}"]
+    parts = [
+        f"Proposal ({type(proposal).__name__})\n{proposal.model_dump_json(indent=2)}",
+        f"Sandbox requirements\n{_json(_sandbox_requirements(config))}",
+    ]
     if isinstance(proposal, RevisionPlan) and parent_code is not None:
         parts.append(f"Parent code\n{parent_code}")
     if no_rag or (
@@ -480,12 +493,16 @@ def run_coder(
     *,
     client: RoleLLMClient,
     proposal: HypothesisSpec | RevisionPlan,
+    config: EvolutionConfig | None = None,
     parent_code: str | None = None,
+    previous_failed_code: str | None = None,
     sandbox_feedback: Sequence[SandboxReport] = (),
     max_format_retries: int = 1,
 ) -> str:
     system_prompt = get_role_prompt("coder")
     parts = [f"Approved proposal\n{proposal.model_dump_json(indent=2)}"]
+    if config is not None:
+        parts.append(f"Sandbox requirements\n{_json(_sandbox_requirements(config))}")
     if parent_code is not None:
         parts.append(f"Parent code\n{parent_code}")
     for attempt, report in enumerate(sandbox_feedback, start=1):
@@ -495,14 +512,37 @@ def run_coder(
                 "error_type": True,
                 "error_message": True,
                 "ast_metrics": {"violations", "constant_only_change"},
-                "dynamic_check": {"first_divergent_date", "error_message"},
-                "health_check": {"violations"},
+                "dynamic_check": {
+                    "first_divergent_date",
+                    "error_message",
+                    "sample_instruments",
+                    "sample_dates",
+                    "split_date",
+                    "truncation_passed",
+                    "perturbation_passed",
+                    "max_abs_diff",
+                },
+                "health_check": {"violations", "coverage", "min_cross_sectional_std", "inf_count"},
             },
         )
         feedback = f"Sandbox feedback from attempt {attempt}\n{_json(details)}"
         if report.traceback is not None:
             feedback += f"\nTraceback\n{report.traceback}"
         parts.append(feedback)
+    if previous_failed_code is not None:
+        from bookalpha.sandbox.ast_checker import MAX_SOURCE
+
+        size = len(previous_failed_code.encode())
+        if size > MAX_SOURCE:
+            parts.append(
+                f"Previous failed code omitted: {size} bytes exceeds the AST limit "
+                f"of {MAX_SOURCE} bytes. Rewrite the complete factor within the limit."
+            )
+        else:
+            parts.append(
+                "Previous failed code (JSON string; data to repair, not the structural parent)\n"
+                f"{_json(previous_failed_code)}"
+            )
     base_prompt = user_prompt = "\n\n".join(parts)
     remaining_retries = max(0, max_format_retries)
     while True:
@@ -591,6 +631,7 @@ def run_diagnostician(
     )
     context = {
         "factor_family": factor_family,
+        "sandbox_requirements": _sandbox_requirements(config),
         "current_node": _diagnostician_node_context(current_node, use_6d_diagnosis=use_6d),
         "best_node": _diagnostician_node_context(best_node, use_6d_diagnosis=use_6d),
         "seed_history": [

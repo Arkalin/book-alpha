@@ -10,7 +10,7 @@ from typing import get_args
 import pytest
 
 from bookalpha.agents.prompts import SUPPORTED_ROLES, SUPPORTED_VERSIONS, get_role_prompt
-from bookalpha.sandbox import quant_ops
+from bookalpha.sandbox import check_factor_ast, quant_ops
 from bookalpha.schemas.common import (
     AUXILIARY_FIELDS,
     AVAILABLE_FIELDS,
@@ -83,6 +83,46 @@ def test_coder_prompt_specifies_entry_point_and_causality() -> None:
             *AUXILIARY_FIELDS,
         ),
     )
+
+
+def test_coder_prompt_example_and_observation_clock() -> None:
+    prompt = get_role_prompt("coder")
+    fence = "```"
+    (example,) = re.findall(rf"^{fence}python\n(.*?)^{fence}$", prompt, flags=re.M | re.S)
+    ast = check_factor_ast(example)
+    assert ast.passed, ast.violations
+    assert 'groupby([day, g]).transform("count")' in example
+    assert "fillna(False)" in example and "按证券已有的观测行计数" in prompt
+    assert "不跳过停牌行" in prompt
+    _assert_identifiers(
+        prompt,
+        (
+            "df[[...]]",
+            "df[mask]",
+            "loc",
+            "iloc",
+            "sort_index",
+            "reindex",
+            "unstack",
+            "dropna",
+            "eq",
+            "np.full",
+            "for",
+            "while",
+            "DictComp",
+            "len(df)",
+        ),
+    )
+
+
+@pytest.mark.parametrize("role", ["researcher", "critic", "diagnostician"])
+def test_proposal_roles_screen_for_implementable_daily_signals(role: str) -> None:
+    prompt = get_role_prompt(role)
+    assert "`quant_ops`" in prompt and "70%" in prompt and "1e-8" in prompt
+    if role == "researcher":
+        assert "保留原书的主体、频率、条件和限定词" in prompt
+    if role == "critic":
+        assert "用 `logic_flaw` 建议" in prompt and "确缺字段才用 `data_unavailable`" in prompt
 
 
 def test_researcher_prompt_matches_hypothesis_schema() -> None:

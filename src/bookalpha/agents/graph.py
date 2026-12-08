@@ -550,18 +550,45 @@ def build_evolution_graph(
 
     def coder(state: SeedGraphState, config: RunnableConfig) -> SeedGraphState:
         run = bind(state, config)
+        seed_index = _seed_index(state)
+        iteration = state.get("iteration", 0)
+        critic_attempt = state.get("critic_attempt", 0)
+        coder_attempt = state.get("coder_attempt", 0)
         node_id = format_node_id(
-            seed_index=_seed_index(state),
-            iteration=state.get("iteration", 0),
-            critic_attempt=state.get("critic_attempt", 0),
-            coder_attempt=state.get("coder_attempt", 0),
+            seed_index=seed_index,
+            iteration=iteration,
+            critic_attempt=critic_attempt,
+            coder_attempt=coder_attempt,
         )
+        previous_failed_code = None
+        feedback = state.get("sandbox_feedback_history", [])
+        if coder_attempt > 0:
+            previous = run.find_node(
+                format_node_id(
+                    seed_index=seed_index,
+                    iteration=iteration,
+                    critic_attempt=critic_attempt,
+                    coder_attempt=coder_attempt - 1,
+                )
+            )
+            if (
+                previous is not None
+                and previous.status == NodeStatus.SANDBOX_FAILED
+                and previous.code is not None
+                and previous.sandbox_report is not None
+            ):
+                previous_failed_code = previous.code
+                # On resume the persisted node can be newer than the in-memory feedback.
+                if not feedback or feedback[-1] != previous.sandbox_report:
+                    feedback = [*feedback, previous.sandbox_report]
         parent_code = run.parent_code()
         code = run_coder(
             client=run.ctx.get_llm_client("coder"),
             proposal=_proposal(state),
+            config=evolution,
             parent_code=parent_code,
-            sandbox_feedback=state.get("sandbox_feedback_history", []),
+            previous_failed_code=previous_failed_code,
+            sandbox_feedback=feedback,
         )
         code_diff = None
         if parent_code is not None:

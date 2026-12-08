@@ -187,3 +187,27 @@ def test_future_availability_branch_without_scalar_lookup_is_rejected():
         "    return df.close\n"
     )
     assert not check_factor_ast(code).passed
+
+
+@pytest.mark.parametrize(
+    ("expression", "reason"),
+    [
+        pytest.param("len(df)", "Global", id="s002-panel-length"),
+        pytest.param('df.close.unstack("instrument")', "unstack", id="s002-wide-reindex"),
+        pytest.param("np.full(5, 0.0)", "full", id="s003-allocation"),
+        pytest.param("df.close.loc[~df.is_suspended]", "loc", id="s003-loc"),
+        pytest.param("df[~df.is_suspended]", "literal feature-column", id="s003-filter"),
+        pytest.param(
+            '{day: i for i, day in enumerate(df.index.get_level_values("datetime"))}',
+            "DictComp",
+            id="s004-date-to-position",
+        ),
+        pytest.param("df.close.dropna()", "dropna", id="s005-compress-history"),
+        pytest.param("df.sort_index()", "sort_index", id="s005-sort"),
+    ],
+)
+def test_event_recipe_shortcuts_remain_disallowed(expression, reason):
+    report = check_factor_ast(
+        "import numpy as np\ndef compute_factor(df):\n    return " + expression
+    )
+    assert not report.passed and reason.lower() in report.violations[0].lower()

@@ -409,6 +409,97 @@ def test_critic_prefetches_each_claim_before_single_tool_free_review(
 
 
 @pytest.mark.parametrize(
+    ("page", "passage", "unsupported", "analogy"),
+    [
+        (
+            168,
+            "Price limits can delay price discovery.",
+            "Price limits and suspensions can delay price discovery.",
+            "A suspension is an analogy, not a mechanism cited from the source.",
+        ),
+        (
+            95,
+            "Monthly turnover measures market-level liquidity.",
+            "An individual stock's event-day turnover measures liquidity.",
+            "Use individual-stock daily turnover as a proxy, not a source claim.",
+        ),
+    ],
+    ids=["s004-extend-price-limits", "s005-market-month-to-stock-day"],
+)
+def test_critic_preserves_scripted_semantic_rejection_with_correct_source_metadata(
+    client: Mock,
+    hypothesis: HypothesisSpec,
+    review: CriticReview,
+    sample_chunk_metadata: ChunkMetadata,
+    page: int,
+    passage: str,
+    unsupported: str,
+    analogy: str,
+) -> None:
+    center = sample_chunk_metadata.model_copy(
+        update={
+            "chunk_id": "price-or-turnover",
+            "page": page,
+            "text": passage,
+        }
+    )
+    bad = SourceClaim(
+        chunk_id=center.chunk_id,
+        book=center.book,
+        chapter=center.chapter,
+        page=page,
+        summary=unsupported,
+    )
+    # In the turnover case the other claim is correct and retained in both submissions.
+    other = hypothesis.source_claim if page == 95 else []
+    proposal = hypothesis.model_copy(update={"source_claim": [*other, bad]})
+    fixed = proposal.model_copy(
+        update={
+            "source_claim": [*other, bad.model_copy(update={"summary": passage})],
+            "creative_extension": proposal.creative_extension.model_copy(
+                update={"delta_from_source": analogy}
+            ),
+        }
+    )
+    contexts = {
+        chunk.chunk_id: _chapter_context(chunk) for chunk in (sample_chunk_metadata, center)
+    }
+    lookup = Mock(side_effect=lambda chunk_id, **kwargs: contexts[chunk_id])
+    rejection = review.model_copy(
+        update={
+            "reject_reason_category": RejectReasonCategory.CITATION_HALLUCINATION,
+            "grounding_feedback": f"Evidence does not support: {unsupported}",
+            "extension_feedback": "Layer 2 passed.",
+            "actionable_suggestions": [analogy],
+        }
+    )
+    client.complete_structured.side_effect = [
+        rejection,
+        review.model_copy(update={"decision": CriticDecision.APPROVE}),
+    ]
+    for submitted, expected in ((proposal, rejection), (fixed, None)):
+        result = run_critic(
+            client=client,
+            config=_config(),
+            services=EvolutionServices(get_chapter_context=lookup),
+            proposal=submitted,
+        )
+        args = client.complete_structured.call_args.kwargs
+        assert args["tools"] == ()
+        assert submitted.model_dump_json(indent=2) in args["user_prompt"]
+        assert passage in args["user_prompt"]
+        if expected is not None:
+            assert result == expected
+        else:
+            assert result.decision == CriticDecision.APPROVE
+    assert lookup.call_args_list == [
+        call(claim.chunk_id, window=1, include_raw_formula=True)
+        for claim in proposal.source_claim * 2
+    ]
+    assert fixed.source_claim[:-1] == other
+
+
+@pytest.mark.parametrize(
     "failure", [KeyError, LookupError, ValueError, FileNotFoundError, None, " "]
 )
 def test_critic_intercepts_unresolvable_citation(
@@ -630,11 +721,16 @@ def test_coder_sends_sandbox_feedback_and_retries_format(
     assert report.dynamic_check is not None and report.health_check is not None
     report.dynamic_check.error_message = "Truncated input produced a different signal."
     report.health_check.violations = ["Excess missing outputs."]
+    failed_code = "def compute_factor(df):\n    # Prior attempt\n    return df.close.eq(df.open)"
     client.complete_text.side_effect = ["```python\npass\n```", FACTOR_CODE]
 
     assert (
         run_coder(
-            client=client, proposal=revision, parent_code=FACTOR_CODE, sandbox_feedback=[report]
+            client=client,
+            proposal=revision,
+            parent_code=FACTOR_CODE,
+            previous_failed_code=failed_code,
+            sandbox_feedback=[report],
         )
         == FACTOR_CODE
     )
@@ -658,6 +754,35 @@ def test_coder_sends_sandbox_feedback_and_retries_format(
     assert retry["user_prompt"].startswith(prompt)
     assert "Format feedback" in retry["user_prompt"]
     assert "def compute_factor(df)" in retry["user_prompt"]
+    assert f"Parent code\n{FACTOR_CODE}" in prompt
+    assert json.loads(prompt.split("Previous failed code", 1)[1].split("\n", 1)[1]) == failed_code
+    details, _ = json.JSONDecoder().raw_decode(prompt.split("Sandbox feedback from attempt 1\n")[1])
+    assert details["dynamic_check"] == report.dynamic_check.model_dump(exclude={"passed", "atol"})
+    assert details["health_check"] == report.health_check.model_dump(
+        include={
+            "violations",
+            "coverage",
+            "min_cross_sectional_std",
+            "inf_count",
+        }
+    )
+
+
+def test_coder_reports_overlong_source_without_echoing_it(client: Mock, hypothesis: HypothesisSpec):
+    from bookalpha.sandbox.ast_checker import MAX_SOURCE
+
+    config = _config()
+    config.sandbox.min_coverage = 0.75
+    too_long = "字" * (MAX_SOURCE // 3 + 1)
+    client.complete_text.return_value = FACTOR_CODE
+    assert (
+        run_coder(client=client, config=config, proposal=hypothesis, previous_failed_code=too_long)
+        == FACTOR_CODE
+    )
+    client.complete_text.assert_called_once()
+    prompt = client.complete_text.call_args.kwargs["user_prompt"]
+    assert "Previous failed code omitted:" in prompt
+    assert "字" not in prompt and '"min_coverage": 0.75' in prompt
 
 
 @pytest.mark.parametrize("max_format_retries", [0, 1, 2])

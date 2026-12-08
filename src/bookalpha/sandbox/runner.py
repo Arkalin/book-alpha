@@ -234,33 +234,47 @@ def _dynamic(
     history: int,
     split_date: str | None,
     atol: float,
+    *,
+    full_signal: pd.Series | None = None,
 ) -> DynamicCheckResult:
     opts = cfg.sandbox
-    names = df.index.get_level_values("instrument").unique()[: opts.dynamic_sample_instruments]
-    dates = df.index.get_level_values("datetime").unique()
+    instruments = df.index.get_level_values("instrument")
+    names = instruments.unique()
+    targets = names[: opts.dynamic_sample_instruments]
+    panel_dates = df.index.get_level_values("datetime")
+    dates = panel_dates.unique()
     sample_dates = dates[: min(len(dates), opts.dynamic_sample_dates + 2 * history)]
-    sample = df.loc[
-        df.index.get_level_values("instrument").isin(names)
-        & df.index.get_level_values("datetime").isin(sample_dates)
-    ]
+    sample_mask = instruments.isin(targets) & panel_dates.isin(sample_dates)
+    sample = df.loc[sample_mask]
     common: dict[str, Any] = dict(
-        sample_instruments=max(1, len(names)), sample_dates=max(1, len(sample_dates)), atol=atol
+        sample_instruments=max(1, instruments[sample_mask].nunique()),
+        sample_dates=max(1, panel_dates[sample_mask].nunique()),
+        atol=atol,
     )
-    try:
-        if not math.isfinite(atol) or atol < 0 or len(sample_dates) < history + 2:
-            raise ValueError("Insufficient history or invalid dynamic tolerance")
-        split = (
-            pd.Timestamp(split_date)
-            if split_date
-            else sample_dates[max(history, len(sample_dates) // 2)]
-        )
-        if split not in sample_dates or split >= sample_dates[-1] or split < sample_dates[history]:
-            raise ValueError("Split date must leave mature history and future observations")
+
+    def check_deadline() -> None:
+        if time.monotonic() >= deadline:
+            raise _WorkerError("Timeout", "Overall sandbox deadline exceeded")
+
+    def check_probe(
+        panel: pd.DataFrame,
+        split: pd.Timestamp,
+        *,
+        baseline: pd.Series | None = None,
+    ) -> tuple[DynamicCheckResult, str | None]:
+        """Only a consistent probe with insufficient evidence returns counts for fallback."""
         common["split_date"] = split.isoformat()
-        mask = sample.index.get_level_values("datetime") <= split
-        full = _run_worker(code, sample, cfg, deadline).loc[mask]
-        truncated = _run_worker(code, sample.loc[mask], cfg, deadline)
-        perturbed = sample.copy()
+        check_deadline()
+        probe_dates = panel.index.get_level_values("datetime")
+        mask = probe_dates <= split
+        if not mask.any() or mask.all():
+            raise ValueError(
+                "Split date must leave historical and future observations in the probe"
+            )
+        prefix = panel.loc[mask]
+        full = baseline if baseline is not None else _run_worker(code, panel, cfg, deadline)
+        truncated = _run_worker(code, prefix, cfg, deadline)
+        perturbed = panel.copy()
         rng = np.random.default_rng(42)
         for col in perturbed:
             if col.startswith("is_"):
@@ -270,28 +284,82 @@ def _dynamic(
                 # Changing a column's dtype could also change calculations before the cutoff.
                 changed = values * rng.uniform(2, 20, len(values))
                 perturbed.loc[~mask, col] = changed.astype(values.dtype)
-        altered = _run_worker(code, perturbed, cfg, deadline).loc[mask]
-        mature = sample.loc[mask].groupby(level="instrument").cumcount() >= history
-        signals = [s.loc[mature] for s in (full, truncated, altered)]
-        informative = np.isfinite(signals[0]) & np.isfinite(signals[1]) & np.isfinite(signals[2])
-        if not len(signals[0]) or not informative.groupby(level="instrument").any().all():
-            raise ValueError("Insufficient finite historical comparison")
-        matches = [
-            np.isclose(signals[0], s, atol=atol, rtol=0, equal_nan=True) for s in signals[1:]
-        ]
-        passed = [bool(m.all()) for m in matches]
-        differences = np.concatenate([(signals[0] - s).abs().to_numpy() for s in signals[1:]])
-        finite = differences[np.isfinite(differences)]
-        bad = ~(matches[0] & matches[1])
-        first = signals[0].index.get_level_values("datetime")[bad].min() if bad.any() else None
-        return DynamicCheckResult(
-            passed=all(passed),
-            truncation_passed=passed[0],
-            perturbation_passed=passed[1],
-            **common,
-            first_divergent_date=first.isoformat() if first is not None else None,
-            max_abs_diff=float(finite.max()) if len(finite) else None,
+        altered = _run_worker(code, perturbed, cfg, deadline)
+        if not (
+            full.index.identical(panel.index)
+            and truncated.index.identical(prefix.index)
+            and altered.index.identical(panel.index)
+        ):
+            raise ValueError("Dynamic probe output indexes must match their inputs in order")
+        values, cut_values, altered_values = (
+            s.to_numpy(dtype=float, na_value=np.nan)
+            for s in (full.loc[mask], truncated, altered.loc[mask])
         )
+        if any(np.isinf(s).any() for s in (values, cut_values, altered_values)):
+            raise ValueError("Infinite historical output in dynamic probe")
+
+        # Warmup and missing values are exempt from evidence counts, not consistency checks.
+        with np.errstate(over="ignore"):
+            cut_matches = np.isclose(values, cut_values, atol=atol, rtol=0, equal_nan=True)
+            altered_matches = np.isclose(values, altered_values, atol=atol, rtol=0, equal_nan=True)
+            differences = np.abs(np.concatenate((values - cut_values, values - altered_values)))
+        finite = differences[np.isfinite(differences)]
+        bad = ~(cut_matches & altered_matches)
+        result = DynamicCheckResult(
+            passed=False,
+            truncation_passed=bool(cut_matches.all()),
+            perturbation_passed=bool(altered_matches.all()),
+            max_abs_diff=float(finite.max()) if finite.size else None,
+            **common,
+        )
+        if bad.any():
+            result.first_divergent_date = probe_dates[mask][bad.argmax()].isoformat()
+            return result, None
+
+        mature = prefix.groupby(level="instrument").cumcount().to_numpy() >= history
+        historical_names = prefix.index.get_level_values("instrument")
+        mature_targets = mature & historical_names.isin(targets)
+        joint = np.isfinite(values) & np.isfinite(cut_values) & np.isfinite(altered_values)
+        required = historical_names[mature_targets].nunique()
+        covered = historical_names[mature_targets & joint].nunique()
+        result.passed = required > 0 and covered == required
+        check_deadline()
+        if result.passed:
+            return result, None
+        return result, (
+            f"cut={split.isoformat()}, history={history}, mature_rows={mature.sum()}, "
+            f"joint_finite={(mature & joint).sum()}, covered_targets={covered}/{required}"
+        )
+
+    try:
+        if not math.isfinite(atol) or atol < 0 or len(sample_dates) < history + 2:
+            raise ValueError("Insufficient history or invalid dynamic tolerance")
+        split = (
+            pd.Timestamp(split_date)
+            if split_date is not None
+            else sample_dates[max(history, len(sample_dates) // 2)]
+        )
+        if split not in sample_dates or split >= sample_dates[-1] or split < sample_dates[history]:
+            raise ValueError("Split date must leave mature history and future observations")
+        narrow, narrow_counts = check_probe(sample, split)
+        if narrow_counts is None:
+            return narrow
+
+        error = f"Insufficient finite historical comparison: probe=narrow ({narrow_counts})"
+        wide_split = split if split_date is not None else dates[max(history, len(dates) // 2)]
+        if wide_split >= dates[-1]:
+            narrow.error_message = error + "; wide split leaves no future"
+            return narrow
+        if len(sample) == len(df) and wide_split == split:
+            narrow.error_message = error + "; wide probe would repeat the same input and cut"
+            return narrow
+
+        # A same-day statistic can change with membership. Only reuse the full-panel baseline.
+        common.update(sample_instruments=len(names), sample_dates=len(dates))
+        wide, wide_counts = check_probe(df, wide_split, baseline=full_signal)
+        if wide_counts is not None:
+            wide.error_message = error + f"; probe=wide ({wide_counts})"
+        return wide
     except (ValueError, _WorkerError) as exc:
         return DynamicCheckResult(
             passed=False,
@@ -309,7 +377,7 @@ def run_dynamic_leakage_check(
     split_date: str | None = None,
     atol: float = 1e-8,
 ) -> DynamicCheckResult:
-    """Check static safety, then run bounded full/truncated/perturbed workers."""
+    """Check static safety and dynamic consistency, with one bounded evidence fallback."""
     cfg = _default_config()
     deadline = time.monotonic() + cfg.sandbox.timeout_seconds
     ast_metrics, history = _analyze(code, deadline=deadline)
@@ -350,7 +418,14 @@ def execute_factor_in_sandbox(
         frame = prepare_frame(df)
         result = _run_worker(code, frame, cfg, deadline)
         report.dynamic_check = _dynamic(
-            code, frame, cfg, deadline, history, None, cfg.sandbox.dynamic_atol
+            code,
+            frame,
+            cfg,
+            deadline,
+            history,
+            None,
+            cfg.sandbox.dynamic_atol,
+            full_signal=result,
         )
         if not report.dynamic_check.passed:
             kind = "Timeout" if time.monotonic() >= deadline else "Dynamic"
