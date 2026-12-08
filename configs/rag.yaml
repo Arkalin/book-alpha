@@ -1,7 +1,11 @@
+# Run scripts/ingest_books.py --config from the repository root.
+# Set BOOKALPHA_RAG_CONFIG to the same YAML when calling the three ReAct tools.
+# Tagging, embedding and reranking use configs/llm.yaml (or BOOKALPHA_LLM_CONFIG)
+# and the provider credentials in .env. Install .[rag,parse] for PDF ingestion.
 rag:
   parser:
     backend: "docling"
-    fallback_backend: "mineru"
+    fallback_backend: "mineru"  # Optional local mineru CLI with *_content_list.json output
   chunking:
     target_min_tokens: 600
     target_max_tokens: 1000
@@ -9,6 +13,7 @@ rag:
     preserve_formulas: true
     preserve_tables: true
   libraries:
+    # Preparsed Markdown accepts standalone <!-- page: N --> markers (1-based).
     alpha_idea_raw_dir: "data/raw_books/alpha_idea"
     remediation_raw_dir: "data/raw_books/remediation"
     alpha_idea_index_dir: "indexes/alpha_idea"
